@@ -1,0 +1,511 @@
+import {
+  compression,
+  cookies,
+  type DanmakuStreamCleanup,
+  type Episode,
+  type LiveDanmakuComment,
+  SourceError,
+  type WebSocketHandle,
+  ws,
+} from "@plugscape/sdk";
+import { CHROME_USER_AGENT, LIVE_SITE } from "./consts.ts";
+import { danmakuColorOf, danmakuModeOf, danmakuSizeOf } from "./danmaku.ts";
+import { biliRequest, requireData } from "./http.ts";
+import { errorText, logInfo, logWarn } from "./logger.ts";
+import { cookieValue } from "./session.ts";
+import { numericId, plainText, positiveNumber, textOf } from "./util.ts";
+
+/**
+ * 直播弹幕：直播间 WebSocket 长连接。
+ *
+ * 流程与网页端一致：签名取 `getDanmuInfo` 拿到 token 与弹幕服务器 →
+ * 连接 `wss://<host>:<wss_port>/sub` → 发送鉴权包（op=7）→ 每 30 秒心跳（op=2）→
+ * 服务端推送通知包（op=5），包体可能是明文 JSON、zlib 或 brotli 压缩的包序列。
+ */
+
+const OP_HEARTBEAT = 2;
+const OP_CMD = 5;
+const OP_AUTH = 7;
+const OP_AUTH_REPLY = 8;
+
+const VER_ZLIB = 2;
+const VER_BROTLI = 3;
+
+/** 与服务端协商 zlib（protover 2），宿主一定有该解压能力。 */
+const AUTH_PROTOVER = 2;
+/** 网页端心跳包体是这个字符串，服务端按 op=2 识别。 */
+const HEARTBEAT_BODY = "[object Object]";
+const HEARTBEAT_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+/** 断线重连次数与每次的基础等待时间。 */
+const MAX_RECONNECT = 3;
+const RECONNECT_DELAY_MS = 3000;
+/** 压缩包最多展开几层，避免异常数据递归过深。 */
+const MAX_PACKET_DEPTH = 3;
+/** 单条合并弹幕一次最多补发多少条，防止连击刷屏。 */
+const MAX_COMBO_BURST = 20;
+
+const CMD_SEPARATOR_MAX_CODE = 0x1f;
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder("utf-8");
+
+interface DanmuInfoData {
+  token?: unknown;
+  host_list?: Array<{ host?: unknown; wss_port?: unknown }>;
+}
+
+interface RawPacket {
+  version: number;
+  op: number;
+  body: Uint8Array;
+}
+
+function toBytes(data: string | Uint8Array): Uint8Array {
+  return typeof data === "string" ? TEXT_ENCODER.encode(data) : data;
+}
+
+/** 按 16 字节头打包一条报文。 */
+function encodePacket(
+  op: number,
+  body: string | Uint8Array,
+  version = 1,
+): Uint8Array {
+  const payload = typeof body === "string" ? TEXT_ENCODER.encode(body) : body;
+  const buffer = new Uint8Array(16 + payload.length);
+  const view = new DataView(buffer.buffer);
+  view.setUint32(0, buffer.length);
+  view.setUint16(4, 16);
+  view.setUint16(6, version);
+  view.setUint32(8, op);
+  view.setUint32(12, 1);
+  buffer.set(payload, 16);
+  return buffer;
+}
+
+function decodePackets(buffer: Uint8Array): RawPacket[] {
+  const packets: RawPacket[] = [];
+  const view = new DataView(
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
+  );
+  let offset = 0;
+  while (offset + 16 <= buffer.length) {
+    const length = view.getUint32(offset);
+    const headerLength = view.getUint16(offset + 4);
+    const version = view.getUint16(offset + 6);
+    const op = view.getUint32(offset + 8);
+    // 长度异常时无法继续切分，丢弃剩余字节。
+    if (length < 16 || headerLength < 16 || offset + length > buffer.length) {
+      break;
+    }
+    packets.push({
+      version,
+      op,
+      body: buffer.subarray(offset + headerLength, offset + length),
+    });
+    offset += length;
+  }
+  return packets;
+}
+
+/** 展开压缩包：zlib/brotli 解压后可能是多条报文，需要递归切分。 */
+async function expandPackets(
+  buffer: Uint8Array,
+  depth = 0,
+): Promise<RawPacket[]> {
+  if (depth > MAX_PACKET_DEPTH) return [];
+  const packets: RawPacket[] = [];
+  for (const packet of decodePackets(buffer)) {
+    if (packet.version === VER_ZLIB) {
+      packets.push(
+        ...(await expandPackets(
+          await compression.decompress("zlib", packet.body),
+          depth + 1,
+        )),
+      );
+    } else if (packet.version === VER_BROTLI) {
+      packets.push(
+        ...(await expandPackets(
+          await compression.decompress("brotli", packet.body),
+          depth + 1,
+        )),
+      );
+    } else {
+      packets.push(packet);
+    }
+  }
+  return packets;
+}
+
+/**
+ * 命令体里可能拼接多个 JSON，用控制字符分隔。
+ * 这里按字符码切分而不是正则，避免把控制字符写进正则字面量。
+ */
+function splitCommandText(text: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  for (const char of text) {
+    if (char.charCodeAt(0) <= CMD_SEPARATOR_MAX_CODE) {
+      if (current.length > 0) parts.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current.length > 0) parts.push(current);
+  return parts;
+}
+
+/** 解析一个命令包里的所有 JSON 消息。 */
+function decodeCmdPayload(body: Uint8Array): Array<Record<string, unknown>> {
+  const messages: Array<Record<string, unknown>> = [];
+  for (const part of splitCommandText(TEXT_DECODER.decode(body))) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object") {
+        messages.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // 无法解析的片段直接忽略，不影响同一包内的其他消息。
+    }
+  }
+  return messages;
+}
+
+/** `DANMU_MSG:4:0:2:2:2:0` 这类命令只取冒号前的部分。 */
+function cmdNameOf(message: Record<string, unknown>): string {
+  const cmd = plainText(message.cmd);
+  const delimiter = cmd.indexOf(":");
+  return delimiter >= 0 ? cmd.slice(0, delimiter) : cmd;
+}
+
+function parseHexColor(value: unknown): number | undefined {
+  const text = plainText(value).replace(/^#|^0x/i, "");
+  if (!/^[0-9a-f]{6}$/i.test(text)) return undefined;
+  return Number.parseInt(text, 16);
+}
+
+function normalDanmaku(
+  message: Record<string, unknown>,
+): LiveDanmakuComment | undefined {
+  const info = message.info;
+  if (!Array.isArray(info)) return undefined;
+  const property = Array.isArray(info[0]) ? info[0] : [];
+  const text = typeof info[1] === "string" ? info[1].trim() : "";
+  if (!text) return undefined;
+  const mode = danmakuModeOf(property[1]);
+  if (!mode) return undefined;
+  const color = danmakuColorOf(property[3]);
+  const size = danmakuSizeOf(property[2]);
+  return {
+    mode,
+    text,
+    ...(color === undefined ? {} : { color }),
+    ...(size === undefined ? {} : { size }),
+  };
+}
+
+function superChatDanmaku(
+  message: Record<string, unknown>,
+  priceKey: "price" | "rmb",
+  idKey: "id" | "msg_id",
+): LiveDanmakuComment[] {
+  const data = message.data;
+  if (!data || typeof data !== "object") return [];
+  const payload = data as Record<string, unknown>;
+  const text = plainText(payload.message);
+  if (!text) return [];
+  // 价格与 id 在不同命令里可能是数字或字符串。
+  const price = textOf(payload[priceKey]);
+  const color = parseHexColor(payload.message_font_color);
+  const id = textOf(payload[idKey]);
+  return [
+    {
+      ...(id ? { id } : {}),
+      mode: "bottom",
+      text: `[SC-¥${price}] ${text}`,
+      ...(color === undefined ? {} : { color }),
+    },
+  ];
+}
+
+function comboDanmaku(
+  message: Record<string, unknown>,
+  counts: Map<string, number>,
+): LiveDanmakuComment[] {
+  const data = message.data;
+  if (!data || typeof data !== "object") return [];
+  const payload = data as Record<string, unknown>;
+  if (Number(payload.type) !== 102) return [];
+  let detail: unknown;
+  try {
+    detail = JSON.parse(plainText(payload.data));
+  } catch {
+    return [];
+  }
+  if (!detail || typeof detail !== "object") return [];
+  const combo = (detail as Record<string, unknown>).combo;
+  if (!Array.isArray(combo)) return [];
+
+  const comments: LiveDanmakuComment[] = [];
+  for (const entry of combo) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const id = textOf(item.id);
+    const count = Math.trunc(positiveNumber(item.cnt) ?? 0);
+    const text = plainText(item.content);
+    if (!id || count <= 0 || !text) continue;
+    const sent = counts.get(id) ?? 0;
+    if (count <= sent) continue;
+    counts.set(id, count);
+    // 连击只补发增量，并限制单次补发数量。
+    for (
+      let index = 0;
+      index < Math.min(count - sent, MAX_COMBO_BURST);
+      index += 1
+    ) {
+      comments.push({ mode: "scroll", text });
+    }
+  }
+  return comments;
+}
+
+function systemDanmaku(
+  message: Record<string, unknown>,
+  label: string,
+): LiveDanmakuComment[] {
+  const text = plainText(message.msg);
+  return text
+    ? [{ mode: "bottom", color: 0xff0000, text: `[${label}] ${text}` }]
+    : [];
+}
+
+/** 把一条通知命令翻译成宿主弹幕。 */
+function commentsOf(
+  message: Record<string, unknown>,
+  counts: Map<string, number>,
+): LiveDanmakuComment[] {
+  switch (cmdNameOf(message)) {
+    case "DANMU_MSG": {
+      const comment = normalDanmaku(message);
+      return comment ? [comment] : [];
+    }
+    case "SUPER_CHAT_MESSAGE":
+      return superChatDanmaku(message, "price", "id");
+    case "LIVE_OPEN_PLATFORM_SUPER_CHAT":
+      return superChatDanmaku(message, "rmb", "msg_id");
+    case "DM_INTERACTION":
+      return comboDanmaku(message, counts);
+    case "WARNING":
+      return systemDanmaku(message, "直播警告");
+    case "CUT_OFF":
+      return systemDanmaku(message, "直播切断");
+    default:
+      return [];
+  }
+}
+
+/** 取弹幕服务器地址与鉴权 token。 */
+async function fetchDanmakuServer(
+  roomId: string,
+): Promise<{ url: string; token: string }> {
+  const { envelope } = await biliRequest<DanmuInfoData>(
+    "/xlive/web-room/v1/index/getDanmuInfo",
+    {
+      live: true,
+      signed: true,
+      params: { id: roomId, type: 0 },
+      referer: `${LIVE_SITE}/${roomId}`,
+    },
+  );
+  const data = requireData(envelope);
+  const token = plainText(data.token);
+  const host = (Array.isArray(data.host_list) ? data.host_list : [])
+    .map((item) => ({
+      host: plainText(item?.host),
+      port: positiveNumber(item?.wss_port),
+    }))
+    .find((item) => item.host.length > 0 && item.port !== undefined);
+  if (!token || !host || host.port === undefined) {
+    throw new SourceError("PARSE", "直播间未返回弹幕连接参数");
+  }
+  return { token, url: `wss://${host.host}:${Math.trunc(host.port)}/sub` };
+}
+
+/**
+ * 订阅直播弹幕。
+ *
+ * 连接与重连都在后台进行，函数本身立即返回清理函数；宿主离开播放页时调用它。
+ */
+export async function startLiveDanmaku(
+  episode: Episode,
+  emit: (comments: LiveDanmakuComment[]) => void,
+): Promise<DanmakuStreamCleanup> {
+  const roomId = numericId(episode.extras?.roomId);
+  if (!roomId) {
+    logWarn("直播剧集缺少房间号，无法订阅弹幕", { episode: episode.id });
+    return () => {};
+  }
+
+  let closed = false;
+  let handle: WebSocketHandle | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let attempt = 0;
+  let connecting = false;
+  const comboCounts = new Map<string, number>();
+
+  const clearTimers = (): void => {
+    if (heartbeat !== undefined) clearInterval(heartbeat);
+    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+    heartbeat = undefined;
+    reconnectTimer = undefined;
+  };
+
+  const stop = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    clearTimers();
+    const current = handle;
+    handle = undefined;
+    if (current) {
+      try {
+        await current.close(1000);
+      } catch {
+        // 已经断开时忽略关闭错误。
+      }
+    }
+    logInfo("直播弹幕订阅已结束", { roomId });
+  };
+
+  const scheduleReconnect = (reason: string): void => {
+    if (closed) return;
+    clearTimers();
+    attempt += 1;
+    if (attempt > MAX_RECONNECT) {
+      logWarn("直播弹幕重连次数用尽", { roomId, attempt: attempt - 1 });
+      return;
+    }
+    const delay = RECONNECT_DELAY_MS * attempt;
+    logWarn("直播弹幕连接断开，准备重连", {
+      roomId,
+      reason,
+      attempt,
+      delayMs: delay,
+    });
+    reconnectTimer = setTimeout(() => {
+      connect().catch((error: unknown) => {
+        logWarn("直播弹幕重连失败", { roomId, error: errorText(error) });
+        scheduleReconnect("重连失败");
+      });
+    }, delay);
+  };
+
+  const connect = async (): Promise<void> => {
+    // 同一时间只允许一个连接过程，避免重连时叠加多个 socket。
+    if (closed || connecting) return;
+    connecting = true;
+    try {
+      const server = await fetchDanmakuServer(roomId);
+      if (closed) return;
+      const buvid = (await cookies.get(`${LIVE_SITE}/`, "buvid3"))?.value ?? "";
+      if (closed) return;
+
+      const socket = await ws.connect(server.url, {
+        headers: {
+          "User-Agent": CHROME_USER_AGENT,
+          Origin: LIVE_SITE,
+          Referer: `${LIVE_SITE}/${roomId}`,
+        },
+        timeoutMs: CONNECT_TIMEOUT_MS,
+      });
+      if (closed) {
+        await socket.close(1000).catch(() => {});
+        return;
+      }
+
+      try {
+        await socket.send(
+          encodePacket(
+            OP_AUTH,
+            JSON.stringify({
+              uid: Number(cookieValue("DedeUserID") ?? 0) || 0,
+              roomid: Number(roomId),
+              protover: AUTH_PROTOVER,
+              buvid,
+              platform: "web",
+              type: 2,
+              key: server.token,
+            }),
+          ),
+        );
+      } catch (error) {
+        // 鉴权包没发出去就不算连上，关掉 socket 后交给重连逻辑。
+        await socket.close(1000).catch(() => {});
+        throw error;
+      }
+      if (closed) {
+        await socket.close(1000).catch(() => {});
+        return;
+      }
+
+      handle = socket;
+      // 鉴权成功后才清零重连计数，发送失败仍计入连续失败。
+      attempt = 0;
+      heartbeat = setInterval(() => {
+        void socket
+          .send(encodePacket(OP_HEARTBEAT, HEARTBEAT_BODY))
+          .catch((error: unknown) => {
+            logWarn("直播弹幕心跳发送失败", {
+              roomId,
+              error: errorText(error),
+            });
+          });
+      }, HEARTBEAT_MS);
+
+      socket.onMessage(async (data) => {
+        if (closed) return;
+        try {
+          const packets = await expandPackets(toBytes(data));
+          const comments: LiveDanmakuComment[] = [];
+          for (const packet of packets) {
+            if (packet.op === OP_AUTH_REPLY) {
+              logInfo("直播弹幕鉴权完成", { roomId });
+              continue;
+            }
+            if (packet.op !== OP_CMD) continue;
+            for (const message of decodeCmdPayload(packet.body)) {
+              comments.push(...commentsOf(message, comboCounts));
+            }
+          }
+          if (comments.length > 0 && !closed) emit(comments);
+        } catch (error) {
+          logWarn("直播弹幕解析失败", { roomId, error: errorText(error) });
+        }
+      });
+
+      socket.onClose((code, reason) => {
+        if (handle !== socket) return;
+        handle = undefined;
+        scheduleReconnect(`code=${code} ${plainText(reason)}`);
+      });
+      socket.onError((message) => {
+        logWarn("直播弹幕连接错误", { roomId, message: plainText(message) });
+      });
+
+      logInfo("直播弹幕已连接", { roomId, url: server.url });
+    } finally {
+      connecting = false;
+    }
+  };
+
+  connect().catch((error: unknown) => {
+    logWarn("直播弹幕连接失败", { roomId, error: errorText(error) });
+    scheduleReconnect("首次连接失败");
+  });
+
+  return stop;
+}

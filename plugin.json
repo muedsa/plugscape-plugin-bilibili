@@ -1,0 +1,149 @@
+{
+  "$schema": "./node_modules/@plugscape/sdk/schema/plugin.schema.json",
+  "id": "com.plugscape.bilibili",
+  "name": "哔哩哔哩",
+  "version": "1.0.0",
+  "apiVersion": "1.0",
+  "entry": "main.js",
+  "description": "浏览热门与推荐视频、搜索稿件和直播间、查看 UP 主投稿并播放，支持扫码登录后的稍后再看、观看历史与关注直播，DASH 分轨自动合并音轨，稿件与直播均可加载弹幕，详情页可直接点赞、投币与加入稍后再看。",
+  "author": "MUEDSA",
+  "license": "MIT",
+  "capabilities": {
+    "search": true,
+    "globalSearch": true,
+    "home": true,
+    "catalog": true,
+    "live": true,
+    "danmaku": ["custom"]
+  },
+  "channels": [
+    {
+      "id": "popular",
+      "title": "热门视频"
+    },
+    {
+      "id": "recommend",
+      "title": "推荐视频"
+    },
+    {
+      "id": "dynamic",
+      "title": "视频动态"
+    },
+    {
+      "id": "live",
+      "title": "正在直播"
+    },
+    {
+      "id": "watch-later",
+      "title": "稍后再看"
+    },
+    {
+      "id": "history",
+      "title": "历史记录"
+    }
+  ],
+  "pages": [
+    {
+      "id": "recommend",
+      "title": "推荐"
+    },
+    {
+      "id": "popular",
+      "title": "热门"
+    },
+    {
+      "id": "login",
+      "title": "账号"
+    }
+  ],
+  "settings": [
+    {
+      "key": "quality",
+      "type": "select",
+      "label": "优先清晰度",
+      "default": "116",
+      "options": [
+        {
+          "label": "8K 超高清（需大会员）",
+          "value": "127"
+        },
+        {
+          "label": "杜比视界（需大会员）",
+          "value": "126"
+        },
+        {
+          "label": "HDR 真彩（需大会员）",
+          "value": "125"
+        },
+        {
+          "label": "4K 超高清（需大会员）",
+          "value": "120"
+        },
+        {
+          "label": "1080P 60帧（需大会员）",
+          "value": "116"
+        },
+        {
+          "label": "1080P 高码率（需大会员）",
+          "value": "112"
+        },
+        {
+          "label": "1080P 高清（需登录）",
+          "value": "80"
+        },
+        {
+          "label": "720P 60帧",
+          "value": "74"
+        },
+        {
+          "label": "720P 准高清",
+          "value": "64"
+        },
+        {
+          "label": "480P 标清",
+          "value": "32"
+        },
+        {
+          "label": "360P 流畅",
+          "value": "16"
+        },
+        {
+          "label": "240P 极速",
+          "value": "6"
+        }
+      ]
+    },
+    {
+      "key": "codec",
+      "type": "select",
+      "label": "优先编码",
+      "default": "hevc",
+      "options": [
+        { "label": "AVC（H.264）", "value": "avc" },
+        { "label": "HEVC（H.265）", "value": "hevc" },
+        { "label": "AV1", "value": "av1" }
+      ]
+    },
+    {
+      "key": "reportHistory",
+      "type": "select",
+      "label": "播放历史上报",
+      "default": "off",
+      "options": [
+        {
+          "label": "不上报",
+          "value": "off"
+        },
+        {
+          "label": "上报开始播放",
+          "value": "start"
+        },
+        {
+          "label": "上报播放结束",
+          "value": "end"
+        }
+      ]
+    }
+  ],
+  "permissions": ["network", "secrets", "pages"]
+}
