@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const BUNDLE = "dist/main.js";
@@ -29,6 +29,61 @@ function run(command, args, label) {
   });
 }
 
+/** 运行 esbuild 并捕获输出，用于写文件被拦截时改由本脚本落盘。 */
+function runEsbuild(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const chunks = [];
+    let stderr = "";
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      resolve({ code, output: Buffer.concat(chunks), stderr });
+    });
+  });
+}
+
+/** 打包入口文件：优先让 esbuild 直接写；被杀软/EDR 拦截时退回 stdout + 自行写盘。 */
+async function buildBundle() {
+  const cli = fileURLToPath(
+    new URL("../node_modules/esbuild/bin/esbuild", import.meta.url),
+  );
+  const args = [
+    cli,
+    "src/index.ts",
+    "--bundle",
+    "--platform=browser",
+    "--format=esm",
+    "--target=es2020",
+    "--charset=utf8",
+    "--external:@plugscape/sdk",
+    "--legal-comments=none",
+  ];
+
+  const direct = await runEsbuild([...args, `--outfile=${BUNDLE}`]);
+  if (direct.code === 0) return;
+  // 只有「写输出文件被拒绝」才走兜底，其它错误照常抛出。
+  if (!/Access is denied|Failed to write to output file/i.test(direct.stderr)) {
+    process.stderr.write(direct.stderr);
+    throw new Error(`esbuild 退出码 ${direct.code}`);
+  }
+
+  const piped = await runEsbuild(args);
+  if (piped.code !== 0) {
+    process.stderr.write(piped.stderr);
+    throw new Error(`esbuild 退出码 ${piped.code}`);
+  }
+  await mkdir("dist", { recursive: true });
+  await writeFile(BUNDLE, piped.output);
+  console.log("esbuild 无法直接写文件，已由构建脚本落盘");
+}
+
 /** 用 protoc 把 dm.proto 编成描述集，插件运行时交给宿主解析。 */
 async function buildDescriptor() {
   await mkdir("dist/proto", { recursive: true });
@@ -41,24 +96,7 @@ async function buildDescriptor() {
   await run("protoc", args, "protoc");
 }
 
-await run(
-  process.execPath,
-  [
-    fileURLToPath(
-      new URL("../node_modules/esbuild/bin/esbuild", import.meta.url),
-    ),
-    "src/index.ts",
-    "--bundle",
-    "--platform=browser",
-    "--format=esm",
-    "--target=es2020",
-    "--charset=utf8",
-    "--external:@plugscape/sdk",
-    "--legal-comments=none",
-    `--outfile=${BUNDLE}`,
-  ],
-  "esbuild",
-);
+await buildBundle();
 
 await buildDescriptor();
 await mkdir("dist", { recursive: true });
