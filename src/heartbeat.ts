@@ -1,7 +1,7 @@
 import { crypto } from "@plugscape/sdk";
 import { MAIN_SITE } from "./consts.ts";
 import { biliRequest } from "./http.ts";
-import { errorText, logWarn } from "./logger.ts";
+import { errorText, logDebug, logWarn } from "./logger.ts";
 import { accountSession, cookieValue } from "./session.ts";
 import { numericId } from "./util.ts";
 import { bytesToHex } from "./wbi.ts";
@@ -38,7 +38,7 @@ export async function reportPlayback(report: PlaybackReport): Promise<void> {
     const playedTime = report.mode === "start" ? 1 : -1;
     const sessionId = bytesToHex(await crypto.randomBytes(16));
     const referUrl = `${MAIN_SITE}/?spm_id_from=333.788.0.0`;
-    await biliRequest("/x/click-interface/web/heartbeat", {
+    const { envelope } = await biliRequest("/x/click-interface/web/heartbeat", {
       signed: true,
       referer: referUrl,
       params: {
@@ -80,6 +80,12 @@ export async function reportPlayback(report: PlaybackReport): Promise<void> {
         session: sessionId,
         csrf: session.csrf,
       },
+    });
+    logDebug("上报播放进度", {
+      bvid: report.bvid,
+      mode: report.mode,
+      playType: report.mode === "start" ? 1 : 4,
+      code: envelope.code,
     });
   } catch (error) {
     logWarn("上报播放进度失败", {

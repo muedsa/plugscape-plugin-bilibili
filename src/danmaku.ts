@@ -231,6 +231,7 @@ async function fetchSegments(
     : DANMAKU_MAX_SEGMENTS;
 
   const comments = new Map<string, DanmakuComment>();
+  const startedAt = Date.now();
   let failed = 0;
   let fetched = 0;
   let consecutiveEmpty = 0;
@@ -277,6 +278,15 @@ async function fetchSegments(
   if (comments.size === 0) {
     throw new SourceError("NETWORK", "弹幕分片接口未返回内容");
   }
+  logDebug("弹幕拉取统计", {
+    cid,
+    planned,
+    fetched,
+    failed,
+    comments: comments.size,
+    truncated: comments.size >= DANMAKU_MAX_COMMENTS,
+    ms: Date.now() - startedAt,
+  });
   if (failed > 0) {
     logWarn("部分弹幕分片缺失", { cid, failed, fetched });
   }
@@ -298,7 +308,9 @@ async function fetchXmlDanmaku(
       referer: danmakuReferer(episode),
       timeoutMs: DANMAKU_TIMEOUT_MS,
     });
-    return parseDanmakuXml(xml);
+    const comments = parseDanmakuXml(xml);
+    logDebug("弹幕 XML 兜底完成", { cid, comments: comments.length });
+    return comments;
   } catch (error) {
     logWarn("弹幕 XML 接口也失败", { cid, error: errorText(error) });
     return [];

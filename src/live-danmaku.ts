@@ -45,6 +45,9 @@ const RECONNECT_DELAY_MS = 3000;
 const MAX_PACKET_DEPTH = 3;
 /** 单条合并弹幕一次最多补发多少条，防止连击刷屏。 */
 const MAX_COMBO_BURST = 20;
+/** 调试用阈值：两包间隔超过 10 秒或单次解出 10 个包时各记一条。 */
+const DEBUG_PACKET_GAP_MS = 10_000;
+const DEBUG_BACKLOG_PACKETS = 10;
 
 const CMD_SEPARATOR_MAX_CODE = 0x1f;
 const TEXT_ENCODER = new TextEncoder();
@@ -174,6 +177,12 @@ function decodeCmdPayload(body: Uint8Array): Array<Record<string, unknown>> {
     }
   }
   return messages;
+}
+
+/** 心跳回执（op=3）的 body 是 4 字节大端 int，表示人气值。 */
+function popularityOf(body: Uint8Array): number | undefined {
+  if (body.length !== 4) return undefined;
+  return new DataView(body.buffer, body.byteOffset, 4).getInt32(0);
 }
 
 /** 鉴权回包的 body 形如 `{"code":0}`；解析不出 code 时返回 undefined。 */
@@ -373,6 +382,10 @@ export async function startLiveDanmaku(
   let authed = false;
   let emittedTotal = 0;
   let firstBatchLogged = false;
+  /** 调试用：握手与鉴权耗时、上一包时间。 */
+  let handshakeStartedAt: number | undefined;
+  let authSentAt: number | undefined;
+  let lastPacketAt: number | undefined;
   const comboCounts = new Map<string, number>();
 
   const clearTimers = (): void => {
@@ -431,6 +444,7 @@ export async function startLiveDanmaku(
       const buvid = (await cookies.get(`${LIVE_SITE}/`, "buvid3"))?.value ?? "";
       if (closed) return;
 
+      handshakeStartedAt = Date.now();
       const socket = await ws.connect(server.url, {
         headers: {
           "User-Agent": CHROME_USER_AGENT,
@@ -468,11 +482,16 @@ export async function startLiveDanmaku(
         await socket.close(1000).catch(() => {});
         return;
       }
+      authSentAt = Date.now();
       logDebug("直播弹幕鉴权包已发送", {
         roomId,
         protover: AUTH_PROTOVER,
         uid: Number(cookieValue("DedeUserID") ?? 0) || 0,
         buvid: buvid.length > 0,
+        connectMs:
+          handshakeStartedAt === undefined
+            ? undefined
+            : authSentAt - handshakeStartedAt,
       });
 
       handle = socket;
@@ -500,18 +519,44 @@ export async function startLiveDanmaku(
         if (closed) return;
         try {
           const packets = await expandPackets(toBytes(data));
+          const now = Date.now();
+          const gapMs =
+            lastPacketAt === undefined ? undefined : now - lastPacketAt;
+          lastPacketAt = now;
           logDebug("直播弹幕收到报文", {
             roomId,
             packets: packets.length,
             ops: packets.map((packet) => packet.op),
             bytes: packets.map((packet) => packet.body.length),
+            gapMs,
           });
+          if (gapMs !== undefined && gapMs >= DEBUG_PACKET_GAP_MS) {
+            logDebug("直播弹幕包间隔异常", { roomId, gapMs });
+          }
+          if (packets.length >= DEBUG_BACKLOG_PACKETS) {
+            logDebug("直播弹幕单次积压", {
+              roomId,
+              packets: packets.length,
+              bytes: packets.reduce(
+                (sum, packet) => sum + packet.body.length,
+                0,
+              ),
+            });
+          }
           const comments: LiveDanmakuComment[] = [];
           for (const packet of packets) {
             if (packet.op === OP_AUTH_REPLY) {
               if (authed) continue;
               const code = authCodeOf(packet.body);
-              logDebug("直播弹幕鉴权回包", { roomId, code: code ?? null });
+              logDebug("直播弹幕鉴权回包", {
+                roomId,
+                code: code ?? null,
+                authMs: authSentAt === undefined ? undefined : now - authSentAt,
+                connectMs:
+                  handshakeStartedAt === undefined
+                    ? undefined
+                    : now - handshakeStartedAt,
+              });
               if (code === 0) {
                 authed = true;
                 attempt = 0;
@@ -527,7 +572,7 @@ export async function startLiveDanmaku(
             if (packet.op === OP_HEARTBEAT_REPLY) {
               logDebug("直播弹幕心跳回执", {
                 roomId,
-                popularity: packet.body.length,
+                popularity: popularityOf(packet.body) ?? packet.body.length,
               });
               continue;
             }
@@ -538,9 +583,19 @@ export async function startLiveDanmaku(
             for (const message of decodeCmdPayload(packet.body)) {
               const added = commentsOf(message, comboCounts);
               if (added.length === 0) {
+                // 带上互动类命令的 sub-type，方便判断是否值得映射。
+                const data = message.data;
+                const detail =
+                  data && typeof data === "object"
+                    ? (data as Record<string, unknown>)
+                    : undefined;
+                const type = detail ? textOf(detail.type) : "";
+                const msgType = detail ? textOf(detail.msg_type) : "";
                 logDebug("直播弹幕未转换的命令", {
                   roomId,
                   cmd: cmdNameOf(message),
+                  ...(type ? { type } : {}),
+                  ...(msgType ? { msgType } : {}),
                 });
                 continue;
               }

@@ -472,6 +472,7 @@ const BASE_ROUTES: RouteTable = {
   "/x/web-interface/coin/add": {
     json: { code: 0, data: { like: true } },
   },
+  "/x/click-interface/web/heartbeat": { json: { code: 0, data: {} } },
   "/x/web-interface/history/cursor": (_request, url) => ({
     json:
       url.searchParams.get("type") === "live" ? HISTORY_LIVE : HISTORY_ARCHIVE,
@@ -1821,7 +1822,10 @@ describe("取流", () => {
   test("开启历史上报后补发心跳请求", async () => {
     const host = createHost(
       {},
-      { secrets: LOGGED_IN_SECRETS, settings: { reportHistory: "start" } },
+      {
+        secrets: LOGGED_IN_SECRETS,
+        settings: { reportHistory: "start", debug: "true" },
+      },
     );
     try {
       const episode = await episodeOf(host);
@@ -1831,6 +1835,15 @@ describe("取流", () => {
       expect(calls[0].method).toBe("POST");
       expect(String(calls[0].body)).toContain("csrf=csrf-value");
       expect(String(calls[0].body)).toContain("play_type=1");
+      // 调试模式下记录上报结果，便于排查「看了但历史没记录」。
+      await waitFor(
+        () =>
+          host.log.entries.some((entry) =>
+            entry.message.includes("调试] 上报播放进度"),
+          ),
+        3000,
+        "上报调试日志",
+      );
     } finally {
       host.restore();
     }
@@ -1897,7 +1910,7 @@ function danmakuElemsOf(bytes: Uint8Array): Array<Record<string, unknown>> {
 describe("弹幕", () => {
   test("分片接口失败时回退 XML 弹幕", async () => {
     // BASE_ROUTES 没有 seg.so 路由，请求会 404，从而走 XML 兜底。
-    const host = createHost();
+    const host = createHost({}, { settings: { debug: "true" } });
     try {
       const detail = await host.call<MediaDetail>(source, "getDetail", [
         "BV1xx411c7mD",
@@ -1925,6 +1938,12 @@ describe("弹幕", () => {
       });
       expect(comments[2]).toMatchObject({ mode: "bottom", color: 255 });
       expect(requestsTo(host, "/9001.xml").length).toBe(1);
+      // 调试模式下记录 XML 兜底结果。
+      expect(
+        host.log.entries.some((entry) =>
+          entry.message.includes("调试] 弹幕 XML 兜底完成"),
+        ),
+      ).toBe(true);
     } finally {
       host.restore();
     }
@@ -2001,9 +2020,10 @@ describe("弹幕", () => {
   });
 
   test("按分片接口加载稿件弹幕", async () => {
-    const host = createHost({
-      "/x/v2/dm/web/seg.so": { body: danmakuSegment(99) },
-    });
+    const host = createHost(
+      { "/x/v2/dm/web/seg.so": { body: danmakuSegment(99) } },
+      { settings: { debug: "true" } },
+    );
     try {
       const detail = await host.call<MediaDetail>(source, "getDetail", [
         "BV1xx411c7mD",
@@ -2027,6 +2047,14 @@ describe("弹幕", () => {
       expect(params.get("segment_index")).toBe("1");
       // 分片接口可用时不再请求旧 XML 接口。
       expect(requestsTo(host, "/9001.xml").length).toBe(0);
+      // 调试模式下有分片级与整体统计。
+      const messages = host.log.entries.map((entry) => entry.message);
+      expect(
+        messages.some((message) => message.includes("调试] 弹幕分片")),
+      ).toBe(true);
+      expect(
+        messages.some((message) => message.includes("调试] 弹幕拉取统计")),
+      ).toBe(true);
     } finally {
       host.restore();
     }
@@ -2345,6 +2373,17 @@ describe("直播弹幕", () => {
         type: "message",
         data: livePacket(5, danmuMsgJson({ text: "调试弹幕" })),
       });
+      // 未映射的命令带上 sub-type，方便判断是否值得支持。
+      sockets.push({
+        type: "message",
+        data: livePacket(
+          5,
+          JSON.stringify({
+            cmd: "INTERACT_WORD_V2",
+            data: { msg_type: 1, uname: "路人" },
+          }),
+        ),
+      });
 
       await waitFor(
         () =>
@@ -2368,6 +2407,11 @@ describe("直播弹幕", () => {
       ).toBe(true);
       expect(
         messages.some((message) => message.includes("调试] 直播弹幕推送批次")),
+      ).toBe(true);
+      expect(
+        messages.some((message) =>
+          message.includes("调试] 直播弹幕未转换的命令"),
+        ),
       ).toBe(true);
       await cleanup();
     } finally {
