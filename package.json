@@ -4,7 +4,6 @@
   "version": "1.0.1",
   "description": "Plugscape 插件，提供哔哩哔哩视频、直播与账号能力",
   "type": "module",
-  "packageManager": "pnpm@12.25.1",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build.mjs",
     "package": "tsc -p tsconfig.json && node scripts/build.mjs && node scripts/package.mjs",
@@ -18,14 +17,22 @@
     "lint": "biome check --write ."
   },
   "dependencies": {
-    "@plugscape/sdk": "npm:@muedsa/plugscape-sdk@3.3.0"
+    "@plugscape/sdk": "npm:@muedsa/plugscape-sdk@3.4.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@plugscape/testing": "npm:@muedsa/plugscape-testing@3.3.0",
+    "@plugscape/testing": "npm:@muedsa/plugscape-testing@3.4.0",
     "archiver": "^8.0.0",
     "esbuild": "0.28.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  }
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.26.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.26.0"
 }
