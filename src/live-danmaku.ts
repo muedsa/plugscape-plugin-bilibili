@@ -175,6 +175,18 @@ function decodeCmdPayload(body: Uint8Array): Array<Record<string, unknown>> {
   return messages;
 }
 
+/** 鉴权回包的 body 形如 `{"code":0}`；解析不出 code 时返回 undefined。 */
+function authCodeOf(body: Uint8Array): number | undefined {
+  try {
+    const parsed = JSON.parse(TEXT_DECODER.decode(body).trim()) as unknown;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const code = Number((parsed as { code?: unknown }).code);
+    return Number.isFinite(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** `DANMU_MSG:4:0:2:2:2:0` 这类命令只取冒号前的部分。 */
 function cmdNameOf(message: Record<string, unknown>): string {
   const cmd = plainText(message.cmd);
@@ -356,6 +368,10 @@ export async function startLiveDanmaku(
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let attempt = 0;
   let connecting = false;
+  /** 是否已经收到 code=0 的鉴权回包；心跳与重连计数都以它为准。 */
+  let authed = false;
+  let emittedTotal = 0;
+  let firstBatchLogged = false;
   const comboCounts = new Map<string, number>();
 
   const clearTimers = (): void => {
@@ -453,9 +469,9 @@ export async function startLiveDanmaku(
       }
 
       handle = socket;
-      // 鉴权成功后才清零重连计数，发送失败仍计入连续失败。
-      attempt = 0;
-      heartbeat = setInterval(() => {
+      authed = false;
+      // 心跳要等鉴权回包 code=0 后才开始，重连计数也在那时清零。
+      const sendHeartbeat = (): void => {
         void socket
           .send(encodePacket(OP_HEARTBEAT, HEARTBEAT_BODY))
           .catch((error: unknown) => {
@@ -464,7 +480,13 @@ export async function startLiveDanmaku(
               error: errorText(error),
             });
           });
-      }, HEARTBEAT_MS);
+      };
+      const startHeartbeat = (): void => {
+        if (heartbeat !== undefined || closed) return;
+        // 与 TvBox 版一致：鉴权成功后立刻发一次，再按 30 秒周期发。
+        sendHeartbeat();
+        heartbeat = setInterval(sendHeartbeat, HEARTBEAT_MS);
+      };
 
       socket.onMessage(async (data) => {
         if (closed) return;
@@ -473,7 +495,18 @@ export async function startLiveDanmaku(
           const comments: LiveDanmakuComment[] = [];
           for (const packet of packets) {
             if (packet.op === OP_AUTH_REPLY) {
-              logInfo("直播弹幕鉴权完成", { roomId });
+              if (authed) continue;
+              const code = authCodeOf(packet.body);
+              if (code === 0) {
+                authed = true;
+                attempt = 0;
+                startHeartbeat();
+                logInfo("直播弹幕鉴权完成", { roomId, code });
+              } else {
+                logWarn("直播弹幕鉴权被拒绝", { roomId, code: code ?? null });
+                // 关闭连接交给重连逻辑，避免对着被拒绝的连接继续发心跳。
+                await socket.close(1001).catch(() => {});
+              }
               continue;
             }
             if (packet.op !== OP_CMD) continue;
@@ -481,7 +514,18 @@ export async function startLiveDanmaku(
               comments.push(...commentsOf(message, comboCounts));
             }
           }
-          if (comments.length > 0 && !closed) emit(comments);
+          if (comments.length > 0 && !closed) {
+            emittedTotal += comments.length;
+            if (!firstBatchLogged) {
+              firstBatchLogged = true;
+              logInfo("直播弹幕首批到达", {
+                roomId,
+                comments: comments.length,
+                total: emittedTotal,
+              });
+            }
+            emit(comments);
+          }
         } catch (error) {
           logWarn("直播弹幕解析失败", { roomId, error: errorText(error) });
         }

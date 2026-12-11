@@ -2270,6 +2270,15 @@ describe("直播弹幕", () => {
       });
 
       sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+      // 鉴权成功后立刻发一次心跳，不等 30 秒。
+      await waitFor(() => sockets.sent.length >= 2, 3000, "首个心跳包");
+      const firstHeartbeat = readLivePacket(sockets.sent[1]);
+      expect(firstHeartbeat.op).toBe(2);
+      expect(firstHeartbeat.body).toBe("[object Object]");
+      expect(
+        host.log.entries.some((entry) => entry.message.includes("鉴权完成")),
+      ).toBe(true);
+
       sockets.push({
         type: "message",
         data: livePacket(5, danmuMsgJson({ text: "你好" })),
@@ -2298,6 +2307,10 @@ describe("直播弹幕", () => {
       });
       expect(comments[1]).toMatchObject({ mode: "top" });
       expect(comments[2]).toMatchObject({ mode: "bottom", color: 255 });
+      // 首批弹幕到达时记录条数，便于排查「订阅到了但没画出来」。
+      expect(
+        host.log.entries.some((entry) => entry.message.includes("首批到达")),
+      ).toBe(true);
 
       await cleanup();
     } finally {
@@ -2402,6 +2415,47 @@ describe("直播弹幕", () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
       // 只尝试过一次连接，重连由定时器驱动。
       expect(sockets.urls.length).toBe(1);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("鉴权被拒绝时不发心跳并进入重连", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory },
+    );
+    const comments: LiveDanmakuComment[] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => comments.push(...list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+
+      sockets.push({ type: "message", data: livePacket(8, '{"code":-101}') });
+      await waitFor(
+        () =>
+          host.log.entries.some((entry) =>
+            entry.message.includes("鉴权被拒绝"),
+          ),
+        3000,
+        "鉴权拒绝日志",
+      );
+      await waitFor(
+        () =>
+          host.log.entries.some((entry) => entry.message.includes("准备重连")),
+        3000,
+        "重连日志",
+      );
+
+      // 只有鉴权包，没有心跳，也没有弹幕交给宿主。
+      expect(sockets.sent.length).toBe(1);
+      expect(comments.length).toBe(0);
+      expect(
+        host.log.entries.some((entry) => entry.message.includes("鉴权完成")),
+      ).toBe(false);
+
+      await cleanup();
     } finally {
       host.restore();
     }

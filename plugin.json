@@ -2,7 +2,7 @@
   "$schema": "./node_modules/@plugscape/sdk/schema/plugin.schema.json",
   "id": "com.plugscape.bilibili",
   "name": "哔哩哔哩",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": "1.0",
   "entry": "main.js",
   "description": "浏览热门与推荐视频、搜索稿件和直播间、查看 UP 主投稿并播放，支持扫码登录后的稍后再看、观看历史与关注直播，DASH 分轨自动合并音轨，稿件与直播均可加载弹幕，详情页可直接点赞、投币与加入稍后再看。",
