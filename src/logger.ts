@@ -42,3 +42,23 @@ export function logError(
 ): void {
   log.error(message, details ?? {});
 }
+
+let debugEnabled = false;
+
+/** 调试开关由设置项控制，在 `init` 里调用一次。 */
+export function setDebugEnabled(enabled: boolean): void {
+  debugEnabled = enabled;
+}
+
+export function isDebugEnabled(): boolean {
+  return debugEnabled;
+}
+
+/** 仅调试模式输出的日志，统一加前缀方便筛选。 */
+export function logDebug(
+  message: string,
+  details?: Record<string, unknown>,
+): void {
+  if (!debugEnabled) return;
+  log.info(`[调试] ${message}`, details ?? {});
+}

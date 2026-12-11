@@ -8,7 +8,7 @@ import {
   PASSPORT_SITE,
   REQUEST_TIMEOUT_MS,
 } from "./consts.ts";
-import { errorText, logWarn, safeUrl } from "./logger.ts";
+import { errorText, logDebug, logWarn, safeUrl } from "./logger.ts";
 import { accountSession, expireSession } from "./session.ts";
 import { encodeQuery, type Query, signQuery, wbiMixinKey } from "./wbi.ts";
 
@@ -106,6 +106,7 @@ export async function biliRequest<T>(
   const url = `${originOf(options)}${path}${query ? `?${query}` : ""}`;
 
   let response: HttpResponse;
+  const started = Date.now();
   try {
     response = await http.fetch(url, {
       method: options.form ? "POST" : "GET",
@@ -141,6 +142,12 @@ export async function biliRequest<T>(
   }
   // 凭据失效时立刻清掉，后续请求不再带旧 Cookie，需要登录的栏目也会跳过。
   if (envelope.code === -101) await expireSession();
+  logDebug("B 站请求", {
+    path,
+    status: response.status,
+    code: envelope.code,
+    ms: Date.now() - started,
+  });
   return { envelope, response };
 }
 

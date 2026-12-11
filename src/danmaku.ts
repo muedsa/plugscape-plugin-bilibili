@@ -17,7 +17,7 @@ import {
   MAIN_SITE,
 } from "./consts.ts";
 import { fetchBytes, fetchText } from "./http.ts";
-import { errorText, logInfo, logWarn } from "./logger.ts";
+import { errorText, logDebug, logInfo, logWarn } from "./logger.ts";
 import { numericId, plainText, positiveNumber } from "./util.ts";
 
 /** 分片弹幕的描述集与消息名，来自 `proto/dm.proto`（protoc 生成 `proto/dm.pb`）。 */
@@ -197,11 +197,19 @@ async function fetchSegment(
     `pid=${encodeURIComponent(aid)}`,
     `segment_index=${index}`,
   ].join("&");
+  const started = Date.now();
   const bytes = await fetchBytes(`${API_SITE}/x/v2/dm/web/seg.so?${query}`, {
     referer,
     timeoutMs: DANMAKU_TIMEOUT_MS,
   });
-  return parseDanmakuSegment(bytes);
+  const comments = await parseDanmakuSegment(bytes);
+  logDebug("弹幕分片", {
+    index,
+    bytes: bytes.length,
+    comments: comments.length,
+    ms: Date.now() - started,
+  });
+  return comments;
 }
 
 /**

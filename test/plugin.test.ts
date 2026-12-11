@@ -44,6 +44,7 @@ import {
   videoTracksOf,
 } from "../src/dash.ts";
 import source from "../src/index.ts";
+import { setDebugEnabled } from "../src/logger.ts";
 import { accountSession, setAccountSession } from "../src/session.ts";
 import { md5Hex, signQuery, wbiMixinKey } from "../src/wbi.ts";
 
@@ -596,7 +597,10 @@ function requestsTo(host: MockHost, pathname: string): MockRequest[] {
 beforeEach(() => {
   setAccountSession(undefined);
   config.quality = 64;
+  config.codec = DEFAULT_CODEC;
   config.reportHistory = "off";
+  config.debug = false;
+  setDebugEnabled(false);
 });
 
 /* ------------------------------ 测试 ------------------------------ */
@@ -614,7 +618,7 @@ describe("插件清单", () => {
       [ACCOUNT_PAGE_ID, "popular", "recommend"].sort(),
     );
     const settings = manifest.settings.map((setting) => setting.key).sort();
-    expect(settings).toEqual(["codec", "quality", "reportHistory"]);
+    expect(settings).toEqual(["codec", "debug", "quality", "reportHistory"]);
   });
 
   test("清晰度选项与代码里的取值表一致", () => {
@@ -703,6 +707,7 @@ describe("初始化", () => {
           quality: "32",
           codec: "avc",
           reportHistory: "start",
+          debug: "true",
         },
       },
     );
@@ -711,6 +716,7 @@ describe("初始化", () => {
       expect(config.quality).toBe(32);
       expect(config.codec).toBe("avc");
       expect(config.reportHistory).toBe("start");
+      expect(config.debug).toBe(true);
       expect(
         host.log.entries.some((entry) => entry.message.includes("初始化完成")),
       ).toBe(true);
@@ -736,6 +742,7 @@ describe("初始化", () => {
       expect(config.quality).toBe(DEFAULT_QUALITY);
       expect(config.codec).toBe(DEFAULT_CODEC);
       expect(config.reportHistory).toBe("off");
+      expect(config.debug).toBe(false);
     } finally {
       host.restore();
     }
@@ -2311,7 +2318,57 @@ describe("直播弹幕", () => {
       expect(
         host.log.entries.some((entry) => entry.message.includes("首批到达")),
       ).toBe(true);
+      // 未开调试时不应输出调试日志。
+      expect(
+        host.log.entries.every((entry) => !entry.message.includes("[调试]")),
+      ).toBe(true);
 
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("调试模式打印协议包与弹幕原文", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory, settings: { debug: "true" } },
+    );
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream(() => {});
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+      sockets.push({
+        type: "message",
+        data: livePacket(5, danmuMsgJson({ text: "调试弹幕" })),
+      });
+
+      await waitFor(
+        () =>
+          host.log.entries.some((entry) =>
+            entry.message.includes("调试] 直播弹幕：调试弹幕"),
+          ),
+        3000,
+        "弹幕原文日志",
+      );
+      const messages = host.log.entries.map((entry) => entry.message);
+      expect(
+        messages.some((message) => message.includes("调试] 直播弹幕收到报文")),
+      ).toBe(true);
+      expect(
+        messages.some((message) => message.includes("调试] 直播弹幕鉴权回包")),
+      ).toBe(true);
+      expect(
+        messages.some((message) =>
+          message.includes("调试] 直播弹幕心跳已发送"),
+        ),
+      ).toBe(true);
+      expect(
+        messages.some((message) => message.includes("调试] 直播弹幕推送批次")),
+      ).toBe(true);
       await cleanup();
     } finally {
       host.restore();

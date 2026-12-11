@@ -23,7 +23,7 @@ import {
 import { reportPlayback } from "./heartbeat.ts";
 import { biliRequest, httpsUrl, mediaHeaders, requireData } from "./http.ts";
 import { liveStreamKind } from "./live.ts";
-import { logInfo, logWarn } from "./logger.ts";
+import { logDebug, logInfo, logWarn } from "./logger.ts";
 import { numericId, plainText, positiveNumber } from "./util.ts";
 
 interface PlayUrlSegment {
@@ -143,6 +143,14 @@ function resolveDashMedia(
   if (videos.length === 0) return undefined;
   const video = pickVideoTrack(videos, config.quality, config.codec);
   if (!video) return undefined;
+  logDebug("DASH 选轨", {
+    tracks: videos.length,
+    quality: video.quality,
+    codecId: video.codecId,
+    codecs: video.codecs,
+    bandwidth: video.bandwidth,
+    preferred: config.codec,
+  });
 
   const headers = mediaHeaders(referer);
   const audio = externalAudioOf(pickAudioTrack(dash), headers);

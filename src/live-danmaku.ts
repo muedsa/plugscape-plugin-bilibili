@@ -11,7 +11,7 @@ import {
 import { CHROME_USER_AGENT, LIVE_SITE } from "./consts.ts";
 import { danmakuColorOf, danmakuModeOf, danmakuSizeOf } from "./danmaku.ts";
 import { biliRequest, requireData } from "./http.ts";
-import { errorText, logInfo, logWarn } from "./logger.ts";
+import { errorText, logDebug, logInfo, logWarn } from "./logger.ts";
 import { cookieValue } from "./session.ts";
 import { numericId, plainText, positiveNumber, textOf } from "./util.ts";
 
@@ -24,6 +24,7 @@ import { numericId, plainText, positiveNumber, textOf } from "./util.ts";
  */
 
 const OP_HEARTBEAT = 2;
+const OP_HEARTBEAT_REPLY = 3;
 const OP_CMD = 5;
 const OP_AUTH = 7;
 const OP_AUTH_REPLY = 8;
@@ -467,11 +468,18 @@ export async function startLiveDanmaku(
         await socket.close(1000).catch(() => {});
         return;
       }
+      logDebug("直播弹幕鉴权包已发送", {
+        roomId,
+        protover: AUTH_PROTOVER,
+        uid: Number(cookieValue("DedeUserID") ?? 0) || 0,
+        buvid: buvid.length > 0,
+      });
 
       handle = socket;
       authed = false;
       // 心跳要等鉴权回包 code=0 后才开始，重连计数也在那时清零。
       const sendHeartbeat = (): void => {
+        logDebug("直播弹幕心跳已发送", { roomId, at: Date.now() });
         void socket
           .send(encodePacket(OP_HEARTBEAT, HEARTBEAT_BODY))
           .catch((error: unknown) => {
@@ -492,11 +500,18 @@ export async function startLiveDanmaku(
         if (closed) return;
         try {
           const packets = await expandPackets(toBytes(data));
+          logDebug("直播弹幕收到报文", {
+            roomId,
+            packets: packets.length,
+            ops: packets.map((packet) => packet.op),
+            bytes: packets.map((packet) => packet.body.length),
+          });
           const comments: LiveDanmakuComment[] = [];
           for (const packet of packets) {
             if (packet.op === OP_AUTH_REPLY) {
               if (authed) continue;
               const code = authCodeOf(packet.body);
+              logDebug("直播弹幕鉴权回包", { roomId, code: code ?? null });
               if (code === 0) {
                 authed = true;
                 attempt = 0;
@@ -509,13 +524,55 @@ export async function startLiveDanmaku(
               }
               continue;
             }
-            if (packet.op !== OP_CMD) continue;
+            if (packet.op === OP_HEARTBEAT_REPLY) {
+              logDebug("直播弹幕心跳回执", {
+                roomId,
+                popularity: packet.body.length,
+              });
+              continue;
+            }
+            if (packet.op !== OP_CMD) {
+              logDebug("直播弹幕未处理的 op", { roomId, op: packet.op });
+              continue;
+            }
             for (const message of decodeCmdPayload(packet.body)) {
-              comments.push(...commentsOf(message, comboCounts));
+              const added = commentsOf(message, comboCounts);
+              if (added.length === 0) {
+                logDebug("直播弹幕未转换的命令", {
+                  roomId,
+                  cmd: cmdNameOf(message),
+                });
+                continue;
+              }
+              logDebug("直播弹幕", {
+                roomId,
+                cmd: cmdNameOf(message),
+                comments: added.map((comment) => ({
+                  text: comment.text,
+                  mode: comment.mode,
+                  color: comment.color,
+                })),
+              });
+              for (const comment of added) {
+                // 正文直接进 message，宿主日志只显示 message 时也能看到弹幕内容。
+                logDebug(`直播弹幕：${comment.text}`, {
+                  roomId,
+                  cmd: cmdNameOf(message),
+                  mode: comment.mode,
+                  color: comment.color,
+                  size: comment.size,
+                });
+              }
+              comments.push(...added);
             }
           }
           if (comments.length > 0 && !closed) {
             emittedTotal += comments.length;
+            logDebug("直播弹幕推送批次", {
+              roomId,
+              comments: comments.length,
+              total: emittedTotal,
+            });
             if (!firstBatchLogged) {
               firstBatchLogged = true;
               logInfo("直播弹幕首批到达", {
