@@ -30,7 +30,9 @@ import {
   CODEC_OPTIONS,
   DEFAULT_CODEC,
   DEFAULT_QUALITY,
+  DEFAULT_SMOOTH,
   QUALITY_OPTIONS,
+  SMOOTH_OPTIONS,
 } from "../src/consts.ts";
 import {
   parseDanmakuSegment,
@@ -601,6 +603,7 @@ beforeEach(() => {
   config.codec = DEFAULT_CODEC;
   config.reportHistory = "off";
   config.debug = false;
+  config.smoothMs = DEFAULT_SMOOTH;
   setDebugEnabled(false);
 });
 
@@ -619,7 +622,13 @@ describe("插件清单", () => {
       [ACCOUNT_PAGE_ID, "popular", "recommend"].sort(),
     );
     const settings = manifest.settings.map((setting) => setting.key).sort();
-    expect(settings).toEqual(["codec", "debug", "quality", "reportHistory"]);
+    expect(settings).toEqual([
+      "codec",
+      "debug",
+      "quality",
+      "reportHistory",
+      "smooth",
+    ]);
   });
 
   test("清晰度选项与代码里的取值表一致", () => {
@@ -700,6 +709,19 @@ describe("初始化", () => {
     );
   });
 
+  test("平滑选项与代码里的取值表一致", () => {
+    const smooth = manifest.settings.find(
+      (setting) => setting.key === "smooth",
+    );
+    expect(smooth?.default).toBe(String(DEFAULT_SMOOTH));
+    expect(smooth?.options?.map((option) => option.value)).toEqual(
+      SMOOTH_OPTIONS.map((option) => option.value),
+    );
+    expect(smooth?.options?.map((option) => option.label)).toEqual(
+      SMOOTH_OPTIONS.map((option) => option.label),
+    );
+  });
+
   test("读取设置并预热站点", async () => {
     const host = createHost(
       {},
@@ -709,6 +731,7 @@ describe("初始化", () => {
           codec: "avc",
           reportHistory: "start",
           debug: "true",
+          smooth: "200",
         },
       },
     );
@@ -718,6 +741,7 @@ describe("初始化", () => {
       expect(config.codec).toBe("avc");
       expect(config.reportHistory).toBe("start");
       expect(config.debug).toBe(true);
+      expect(config.smoothMs).toBe(200);
       expect(
         host.log.entries.some((entry) => entry.message.includes("初始化完成")),
       ).toBe(true);
@@ -735,6 +759,7 @@ describe("初始化", () => {
           quality: "999",
           codec: "vp9",
           reportHistory: "unknown",
+          smooth: "33",
         },
       },
     );
@@ -744,6 +769,7 @@ describe("初始化", () => {
       expect(config.codec).toBe(DEFAULT_CODEC);
       expect(config.reportHistory).toBe("off");
       expect(config.debug).toBe(false);
+      expect(config.smoothMs).toBe(DEFAULT_SMOOTH);
     } finally {
       host.restore();
     }
@@ -2413,6 +2439,72 @@ describe("直播弹幕", () => {
           message.includes("调试] 直播弹幕未转换的命令"),
         ),
       ).toBe(true);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  /** 推一批包含多条 DANMU_MSG 的 zlib 消息，模拟服务端攒批。 */
+  async function pushDanmakuBatch(
+    sockets: ReturnType<typeof createLiveSocketRecorder>,
+    texts: string[],
+  ): Promise<void> {
+    const inner = new Uint8Array(
+      texts.flatMap((text) => [...livePacket(5, danmuMsgJson({ text }))]),
+    );
+    const compressed = await compression.compress("zlib", inner);
+    sockets.push({ type: "message", data: livePacket(5, compressed, 2) });
+  }
+
+  test("平滑模式把同一批弹幕错峰交给宿主", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory, settings: { smooth: "100" } },
+    );
+    const batches: LiveDanmakuComment[][] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => batches.push(list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      await pushDanmakuBatch(sockets, ["平滑1", "平滑2", "平滑3", "平滑4"]);
+      await waitFor(() => batches.flat().length >= 4, 3000, "平滑后的弹幕");
+      // 同一批不再一次全给宿主，而是分多个 tick 错峰发射。
+      expect(batches.length).toBeGreaterThan(1);
+      expect(
+        batches.flatMap((batch) => batch.map((item) => item.text)),
+      ).toEqual(["平滑1", "平滑2", "平滑3", "平滑4"]);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("关闭平滑时整批实时交给宿主", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory, settings: { smooth: "0" } },
+    );
+    const batches: LiveDanmakuComment[][] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => batches.push(list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      await pushDanmakuBatch(sockets, ["实时1", "实时2", "实时3", "实时4"]);
+      await waitFor(() => batches.flat().length >= 4, 3000, "实时弹幕");
+      expect(batches.length).toBe(1);
+      expect(batches[0].map((item) => item.text)).toEqual([
+        "实时1",
+        "实时2",
+        "实时3",
+        "实时4",
+      ]);
       await cleanup();
     } finally {
       host.restore();

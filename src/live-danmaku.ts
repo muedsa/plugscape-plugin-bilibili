@@ -8,6 +8,7 @@ import {
   type WebSocketHandle,
   ws,
 } from "@plugscape/sdk";
+import { config } from "./config.ts";
 import { CHROME_USER_AGENT, LIVE_SITE } from "./consts.ts";
 import { danmakuColorOf, danmakuModeOf, danmakuSizeOf } from "./danmaku.ts";
 import { biliRequest, requireData } from "./http.ts";
@@ -48,6 +49,10 @@ const MAX_COMBO_BURST = 20;
 /** 调试用阈值：两包间隔超过 10 秒或单次解出 10 个包时各记一条。 */
 const DEBUG_PACKET_GAP_MS = 10_000;
 const DEBUG_BACKLOG_PACKETS = 10;
+/** 平滑队列上限：溢出时丢最旧的，避免长时间卡顿后补发一大坨。 */
+const SMOOTH_QUEUE_LIMIT = 240;
+/** 平滑时用多少个 tick 排空当前队列，用来约束最大延迟。 */
+const SMOOTH_DRAIN_TICKS = 10;
 
 const CMD_SEPARATOR_MAX_CODE = 0x1f;
 const TEXT_ENCODER = new TextEncoder();
@@ -386,6 +391,9 @@ export async function startLiveDanmaku(
   let handshakeStartedAt: number | undefined;
   let authSentAt: number | undefined;
   let lastPacketAt: number | undefined;
+  /** 平滑发射队列：服务端整批到达时按设置间隔逐条交给宿主。 */
+  let pending: LiveDanmakuComment[] = [];
+  let smoothTimer: ReturnType<typeof setTimeout> | undefined;
   const comboCounts = new Map<string, number>();
 
   const clearTimers = (): void => {
@@ -399,6 +407,9 @@ export async function startLiveDanmaku(
     if (closed) return;
     closed = true;
     clearTimers();
+    if (smoothTimer !== undefined) clearTimeout(smoothTimer);
+    smoothTimer = undefined;
+    pending = [];
     const current = handle;
     handle = undefined;
     if (current) {
@@ -432,6 +443,49 @@ export async function startLiveDanmaku(
         scheduleReconnect("重连失败");
       });
     }, delay);
+  };
+
+  /** 队列按 tick 排空：队列越长每次多发几条，把延迟压在约 1 秒内。 */
+  const pumpSmooth = (): void => {
+    if (smoothTimer !== undefined || closed) return;
+    const interval = config.smoothMs;
+    if (interval <= 0) {
+      if (pending.length > 0) {
+        const batch = pending;
+        pending = [];
+        emit(batch);
+      }
+      return;
+    }
+    smoothTimer = setTimeout(() => {
+      smoothTimer = undefined;
+      if (closed || pending.length === 0) return;
+      const count = Math.max(1, Math.ceil(pending.length / SMOOTH_DRAIN_TICKS));
+      const batch = pending.splice(0, count);
+      logDebug("直播弹幕平滑发射", {
+        roomId,
+        comments: batch.length,
+        queued: pending.length,
+      });
+      emit(batch);
+      if (pending.length > 0) pumpSmooth();
+    }, interval);
+  };
+
+  /** 交给宿主的入口：关闭平滑时整批实时发射，否则排队错峰。 */
+  const deliver = (batch: LiveDanmakuComment[]): void => {
+    if (closed || batch.length === 0) return;
+    if (config.smoothMs <= 0) {
+      emit(batch);
+      return;
+    }
+    pending.push(...batch);
+    if (pending.length > SMOOTH_QUEUE_LIMIT) {
+      const dropped = pending.length - SMOOTH_QUEUE_LIMIT;
+      pending = pending.slice(dropped);
+      logDebug("直播弹幕平滑队列溢出", { roomId, dropped });
+    }
+    pumpSmooth();
   };
 
   const connect = async (): Promise<void> => {
@@ -636,7 +690,7 @@ export async function startLiveDanmaku(
                 total: emittedTotal,
               });
             }
-            emit(comments);
+            deliver(comments);
           }
         } catch (error) {
           logWarn("直播弹幕解析失败", { roomId, error: errorText(error) });
