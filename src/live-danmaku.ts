@@ -51,8 +51,10 @@ const DEBUG_PACKET_GAP_MS = 10_000;
 const DEBUG_BACKLOG_PACKETS = 10;
 /** 平滑队列上限：溢出时丢最旧的，避免长时间卡顿后补发一大坨。 */
 const SMOOTH_QUEUE_LIMIT = 240;
-/** 平滑时用多少个 tick 排空当前队列，用来约束最大延迟。 */
-const SMOOTH_DRAIN_TICKS = 10;
+/** 每个 tick 最多交给宿主几条：批次越小，宿主越不会在同一时刻抢轨道。 */
+const SMOOTH_MAX_PER_TICK = 2;
+/** 目标排空时长：积压时按这个时间均摊，队列再长也不超过单次上限。 */
+const SMOOTH_TARGET_MS = 800;
 
 const CMD_SEPARATOR_MAX_CODE = 0x1f;
 const TEXT_ENCODER = new TextEncoder();
@@ -445,7 +447,7 @@ export async function startLiveDanmaku(
     }, delay);
   };
 
-  /** 队列按 tick 排空：队列越长每次多发几条，把延迟压在约 1 秒内。 */
+  /** 队列按 tick 排空：按 800ms 目标均摊，且单次不超过 2 条。 */
   const pumpSmooth = (): void => {
     if (smoothTimer !== undefined || closed) return;
     const interval = config.smoothMs;
@@ -460,32 +462,55 @@ export async function startLiveDanmaku(
     smoothTimer = setTimeout(() => {
       smoothTimer = undefined;
       if (closed || pending.length === 0) return;
-      const count = Math.max(1, Math.ceil(pending.length / SMOOTH_DRAIN_TICKS));
+      const ticksLeft = Math.max(1, Math.floor(SMOOTH_TARGET_MS / interval));
+      const count = Math.min(
+        SMOOTH_MAX_PER_TICK,
+        Math.max(1, Math.ceil(pending.length / ticksLeft)),
+      );
       const batch = pending.splice(0, count);
       logDebug("直播弹幕平滑发射", {
         roomId,
         comments: batch.length,
         queued: pending.length,
       });
-      emit(batch);
+      try {
+        emit(batch);
+      } catch (error) {
+        logWarn("直播弹幕平滑发射失败", {
+          roomId,
+          error: errorText(error),
+        });
+      }
       if (pending.length > 0) pumpSmooth();
     }, interval);
   };
 
-  /** 交给宿主的入口：关闭平滑时整批实时发射，否则排队错峰。 */
+  /**
+   * 交给宿主的入口：关闭平滑时整批实时发射；否则固定/系统弹幕立即发
+   * （独立轨道且有停留时长），滚动弹幕排队错峰，队列原本为空时首条立即发。
+   */
   const deliver = (batch: LiveDanmakuComment[]): void => {
     if (closed || batch.length === 0) return;
     if (config.smoothMs <= 0) {
       emit(batch);
       return;
     }
-    pending.push(...batch);
+    const immediate = batch.filter((comment) => comment.mode !== "scroll");
+    const scrolling = batch.filter((comment) => comment.mode === "scroll");
+    if (immediate.length > 0) emit(immediate);
+    if (scrolling.length === 0) return;
+    const wasEmpty = pending.length === 0;
+    pending.push(...scrolling);
     if (pending.length > SMOOTH_QUEUE_LIMIT) {
       const dropped = pending.length - SMOOTH_QUEUE_LIMIT;
       pending = pending.slice(dropped);
       logDebug("直播弹幕平滑队列溢出", { roomId, dropped });
     }
-    pumpSmooth();
+    if (wasEmpty) {
+      const first = pending.shift();
+      if (first) emit([first]);
+    }
+    if (pending.length > 0) pumpSmooth();
   };
 
   const connect = async (): Promise<void> => {

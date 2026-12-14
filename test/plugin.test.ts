@@ -2507,9 +2507,15 @@ describe("直播弹幕", () => {
   async function pushDanmakuBatch(
     sockets: ReturnType<typeof createLiveSocketRecorder>,
     texts: string[],
+    mode?: number,
   ): Promise<void> {
     const inner = new Uint8Array(
-      texts.flatMap((text) => [...livePacket(5, danmuMsgJson({ text }))]),
+      texts.flatMap((text) => [
+        ...livePacket(
+          5,
+          danmuMsgJson(mode === undefined ? { text } : { text, mode }),
+        ),
+      ]),
     );
     const compressed = await compression.compress("zlib", inner);
     sockets.push({ type: "message", data: livePacket(5, compressed, 2) });
@@ -2535,6 +2541,74 @@ describe("直播弹幕", () => {
       expect(
         batches.flatMap((batch) => batch.map((item) => item.text)),
       ).toEqual(["平滑1", "平滑2", "平滑3", "平滑4"]);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("首批弹幕立即发射，固定弹幕不参与平滑", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory, settings: { smooth: "200" } },
+    );
+    const batches: LiveDanmakuComment[][] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => batches.push(list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      const pushedAt = Date.now();
+      const inner = new Uint8Array([
+        ...livePacket(5, danmuMsgJson({ text: "顶部公告", mode: 5 })),
+        ...livePacket(5, danmuMsgJson({ text: "滚动1" })),
+        ...livePacket(5, danmuMsgJson({ text: "滚动2" })),
+        ...livePacket(5, danmuMsgJson({ text: "滚动3" })),
+      ]);
+      const compressed = await compression.compress("zlib", inner);
+      sockets.push({ type: "message", data: livePacket(5, compressed, 2) });
+
+      await waitFor(() => batches.length > 0, 3000, "首批弹幕");
+      // 间隔是 200ms，首批不应等 tick。
+      expect(Date.now() - pushedAt).toBeLessThan(190);
+      // 固定弹幕（top）直接发射，不进入滚动弹幕的错峰队列。
+      expect(batches[0].map((item) => item.mode)).toEqual(["top"]);
+
+      await waitFor(() => batches.flat().length >= 4, 3000, "平滑后的滚动弹幕");
+      expect(
+        batches.flatMap((batch) => batch.map((item) => item.text)),
+      ).toEqual(["顶部公告", "滚动1", "滚动2", "滚动3"]);
+      expect(batches.length).toBeGreaterThan(1);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("平滑积压时单批最多 2 条", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory, settings: { smooth: "100" } },
+    );
+    const batches: LiveDanmakuComment[][] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => batches.push(list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      const texts = Array.from(
+        { length: 20 },
+        (_, index) => `批量${index + 1}`,
+      );
+      await pushDanmakuBatch(sockets, texts);
+      await waitFor(() => batches.flat().length >= 20, 5000, "积压弹幕");
+
+      expect(batches.every((batch) => batch.length <= 2)).toBe(true);
+      expect(batches[0].map((item) => item.text)).toEqual(["批量1"]);
       await cleanup();
     } finally {
       host.restore();
