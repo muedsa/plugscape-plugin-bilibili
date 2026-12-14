@@ -63,14 +63,22 @@ export function upMediaId(mid: string | number, page = 1): string {
   return page > 1 ? `${UP_ID_PREFIX}${mid}:${page}` : `${UP_ID_PREFIX}${mid}`;
 }
 
-/**
- * 从搜索词里识别 BV 号或视频链接，用于直接跳转。
+/** 从搜索词里识别 BV 号或视频链接，用于直接跳转。
  * 支持 `BV1xx…`、`https://www.bilibili.com/video/BV1xx…` 与 `av` 号之外的常见写法。
  */
 export function bvIdFromText(query: string): string | undefined {
   if (BV_ID_PATTERN.test(query)) return query;
   return query.match(
     /^https?:\/\/(?:www|m)\.bilibili\.com\/video\/(BV[0-9A-Za-z]{10})(?:[/?#]|$)/,
+  )?.[1];
+}
+
+/** 从搜索词里识别直播间：纯数字房号，或 `live.bilibili.com/<房号>` 链接。 */
+export function liveRoomIdFromText(query: string): string | undefined {
+  const text = query.trim();
+  if (/^\d{1,10}$/.test(text)) return text;
+  return text.match(
+    /^https?:\/\/live\.bilibili\.com\/(\d{1,10})(?:[/?#]|$)/,
   )?.[1];
 }
 

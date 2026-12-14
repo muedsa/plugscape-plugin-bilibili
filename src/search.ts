@@ -1,10 +1,24 @@
 import type { MediaSummary, SearchOptions, SearchResult } from "@plugscape/sdk";
 import { SourceError } from "@plugscape/sdk";
-import { bvIdFromText, cleanText, liveCard, videoCard } from "./cards.ts";
+import {
+  bvIdFromText,
+  cleanText,
+  liveCard,
+  liveRoomIdFromText,
+  videoCard,
+} from "./cards.ts";
 import { SEARCH_SITE } from "./consts.ts";
 import { biliRequest, requireData } from "./http.ts";
+import {
+  fetchRoomInfo,
+  fetchRoomOwner,
+  isLive,
+  type LiveUserInfo,
+  type RoomInfo,
+  roomIdOf,
+} from "./live.ts";
 import { errorText, logInfo, logWarn } from "./logger.ts";
-import { positiveNumber } from "./util.ts";
+import { numericId, positiveNumber } from "./util.ts";
 import { fetchVideoDetail } from "./video.ts";
 
 interface SearchItem {
@@ -74,9 +88,45 @@ function toCard(item: SearchItem): MediaSummary | undefined {
 }
 
 /**
+ * 按房间号直接取直播间卡片；房间不存在或接口失败时返回 undefined，
+ * 让调用方退回关键词搜索（房号也有可能只是普通搜索词）。
+ */
+async function liveRoomCard(roomId: string): Promise<MediaSummary | undefined> {
+  let room: RoomInfo;
+  try {
+    room = await fetchRoomInfo(roomId);
+  } catch (error) {
+    logWarn("按房间号查询直播失败，改用关键词搜索", {
+      roomId,
+      error: errorText(error),
+    });
+    return undefined;
+  }
+  const uid = numericId(room.uid);
+  let owner: LiveUserInfo = {};
+  if (uid) {
+    try {
+      owner = await fetchRoomOwner(uid);
+    } catch (error) {
+      logWarn("获取主播信息失败", { uid, error: errorText(error) });
+    }
+  }
+  const uname = cleanText(owner.uname);
+  const state = isLive(room) ? "直播中" : "未开播";
+  return liveCard({
+    roomId: roomIdOf(room, roomId),
+    title: cleanText(room.title) || (uname ? `[直播] ${uname}` : "[直播]"),
+    uname,
+    cover: room.user_cover ?? room.keyframe,
+    subtitle: uname ? `${uname} · ${state}` : state,
+  });
+}
+
+/**
  * 搜索稿件与直播间。
  * 直播间只能取第一页，因此第二页起只返回稿件。
- * 搜索词本身是 BV 号或视频链接时直接返回该稿件。
+ * 搜索词本身是 BV 号/视频链接时直接返回该稿件；是数字房号（或直播间链接）时
+ * 直接返回该直播间，房间查不到再退回普通搜索。
  */
 export async function search(
   query: string,
@@ -97,6 +147,24 @@ export async function search(
           );
     logInfo("按 BV 号直达搜索完成", { page, items: items.length });
     return { items, hasMore: false, layout: "wide", title: "搜索结果" };
+  }
+
+  const roomId = liveRoomIdFromText(keyword);
+  if (roomId) {
+    if (page > 1) {
+      logInfo("按房间号直达搜索完成", { page, items: 0 });
+      return { items: [], hasMore: false, layout: "wide", title: "搜索结果" };
+    }
+    const card = await liveRoomCard(roomId);
+    if (card) {
+      logInfo("按房间号直达搜索完成", { roomId, items: 1 });
+      return {
+        items: [card],
+        hasMore: false,
+        layout: "wide",
+        title: "搜索结果",
+      };
+    }
   }
 
   // 稿件与直播间两路并行；稿件是主结果，失败时直接抛出，

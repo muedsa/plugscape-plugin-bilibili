@@ -1092,6 +1092,64 @@ describe("搜索", () => {
     }
   });
 
+  test("数字房间号或直播间链接直接返回直播间", async () => {
+    const host = createHost();
+    try {
+      const byId = await host.call<SearchResult>(source, "search", ["778"]);
+      expect(byId.items.map((item) => item.id)).toEqual(["live:778"]);
+      expect(byId.items[0].title).toBe("直播房间标题");
+      expect(byId.items[0].subtitle).toBe("主播丁 · 直播中");
+      expect(byId.items[0].cover?.url).toBe(
+        "https://i0.hdslb.com/bfs/live/o.jpg",
+      );
+
+      const byUrl = await host.call<SearchResult>(source, "search", [
+        "https://live.bilibili.com/778?from=search",
+      ]);
+      expect(byUrl.items.map((item) => item.id)).toEqual(["live:778"]);
+      // 两条路径都不走搜索接口。
+      expect(requestsTo(host, "/x/web-interface/wbi/search/type").length).toBe(
+        0,
+      );
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("房号查不到时退回关键词搜索", async () => {
+    const host = createHost({
+      "/room/v1/Room/get_info": {
+        json: { code: -400, message: "请求错误" },
+      },
+    });
+    try {
+      const result = await host.call<SearchResult>(source, "search", ["999"]);
+      expect(result.items.map((item) => item.id)).toEqual([
+        "BV1zz411c7mG",
+        "live:333",
+      ]);
+      expect(
+        requestsTo(host, "/x/web-interface/wbi/search/type").length,
+      ).toBeGreaterThan(0);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("房号搜索第二页直接返回空，不再查房间", async () => {
+    const host = createHost();
+    try {
+      const result = await host.call<SearchResult>(source, "search", [
+        "778",
+        { page: 2 },
+      ]);
+      expect(result.items).toEqual([]);
+      expect(requestsTo(host, "/room/v1/Room/get_info").length).toBe(0);
+    } finally {
+      host.restore();
+    }
+  });
+
   test("空关键词不发请求", async () => {
     const host = createHost();
     try {
