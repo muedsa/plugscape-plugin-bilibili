@@ -17,11 +17,11 @@
     "lint": "biome check --write ."
   },
   "dependencies": {
-    "@plugscape/sdk": "npm:@muedsa/plugscape-sdk@3.4.0"
+    "@plugscape/sdk": "npm:@muedsa/plugscape-sdk@3.5.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
-    "@plugscape/testing": "npm:@muedsa/plugscape-testing@3.4.0",
+    "@biomejs/biome": "^2.6.11",
+    "@plugscape/testing": "npm:@muedsa/plugscape-testing@3.5.0",
     "archiver": "^8.0.0",
     "esbuild": "0.28.2",
     "typescript": "^7.0.2",
@@ -30,9 +30,9 @@
   "devEngines": {
     "packageManager": {
       "name": "pnpm",
-      "version": "12.26.0",
+      "version": "12.29.0",
       "onFail": "download"
     }
   },
-  "packageManager": "pnpm@12.26.0"
+  "packageManager": "pnpm@12.29.0"
 }
