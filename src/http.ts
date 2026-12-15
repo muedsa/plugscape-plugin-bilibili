@@ -1,4 +1,4 @@
-import { type HttpResponse, http, SourceError } from "@plugscape/sdk";
+import { type HttpResponse, http, json, SourceError } from "@plugscape/sdk";
 import {
   ACCOUNT_PAGE_ID,
   API_SITE,
@@ -133,7 +133,10 @@ export async function biliRequest<T>(
 
   let envelope: ApiEnvelope<T>;
   try {
-    envelope = JSON.parse(response.text ?? "") as ApiEnvelope<T>;
+    // aid 等 64 位 ID 可能超过安全整数范围，按十进制字符串保留。
+    envelope = (await json.parse(response.text ?? "", {
+      largeInteger: "string",
+    })) as ApiEnvelope<T>;
   } catch {
     throw new SourceError("PARSE", "B 站响应无法解析为 JSON");
   }
@@ -234,12 +237,27 @@ async function requestResource(
   return response;
 }
 
+/** 文本资源与请求最终地址；HLS 清单重定向后要用最终地址展开相对路径。 */
+export interface TextResource {
+  text: string;
+  finalUrl: string;
+}
+
 /** 请求非 JSON 文本资源（HTML、m3u8、弹幕 XML）。 */
 export async function fetchText(
   url: string,
   options: ResourceRequestOptions = {},
 ): Promise<string> {
-  return (await requestResource(url, options, "text")).text ?? "";
+  return (await fetchTextResource(url, options)).text;
+}
+
+/** 请求文本资源并保留最终地址，供解析相对路径使用。 */
+export async function fetchTextResource(
+  url: string,
+  options: ResourceRequestOptions = {},
+): Promise<TextResource> {
+  const response = await requestResource(url, options, "text");
+  return { text: response.text ?? "", finalUrl: response.finalUrl };
 }
 
 /** 请求二进制资源（弹幕分片等 protobuf 响应）。 */

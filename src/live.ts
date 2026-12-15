@@ -1,7 +1,12 @@
-import type { Episode } from "@plugscape/sdk";
+import { type Episode, hls } from "@plugscape/sdk";
 import { cleanText, liveMediaId } from "./cards.ts";
 import { LIVE_API_SITE, LIVE_SITE } from "./consts.ts";
-import { biliRequest, fetchText, httpsUrl, requireData } from "./http.ts";
+import {
+  biliRequest,
+  fetchTextResource,
+  httpsUrl,
+  requireData,
+} from "./http.ts";
 import { errorText, logWarn } from "./logger.ts";
 import { cookieValue } from "./session.ts";
 import { numericId, plainText, positiveNumber } from "./util.ts";
@@ -64,8 +69,6 @@ export interface LiveQuality {
   backups: string[];
 }
 
-const STREAM_INF_PREFIX = "#EXT-X-STREAM-INF:";
-
 export function liveReferer(roomId = ""): string {
   return roomId ? `${LIVE_SITE}/${roomId}` : `${LIVE_SITE}/`;
 }
@@ -92,49 +95,6 @@ export async function fetchRoomOwner(uid: string): Promise<LiveUserInfo> {
   return requireData(envelope).info ?? {};
 }
 
-/** 解析 `#EXT-X-STREAM-INF` 属性，引号内的逗号不参与分割。 */
-export function parseStreamInf(line: string): Record<string, string> {
-  const content = line.startsWith(STREAM_INF_PREFIX)
-    ? line.slice(STREAM_INF_PREFIX.length)
-    : line;
-  const attributes: Record<string, string> = {};
-  let current = "";
-  let inQuotes = false;
-  const flush = () => {
-    const trimmed = current.trim();
-    current = "";
-    const delimiter = trimmed.indexOf("=");
-    if (delimiter <= 0) return;
-    attributes[trimmed.slice(0, delimiter).trim()] = trimmed
-      .slice(delimiter + 1)
-      .trim()
-      .replace(/^"|"$/g, "");
-  };
-  for (const char of content) {
-    if (char === '"') {
-      inQuotes = !inQuotes;
-      current += char;
-      continue;
-    }
-    if (char === "," && !inQuotes) {
-      flush();
-      continue;
-    }
-    current += char;
-  }
-  flush();
-  return attributes;
-}
-
-function absoluteUrl(value: string, base: string): string | undefined {
-  if (!value) return undefined;
-  try {
-    return httpsUrl(new URL(value, base).href);
-  } catch {
-    return undefined;
-  }
-}
-
 function orderOf(value: unknown, fallback: number): number {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : fallback;
@@ -146,28 +106,25 @@ function orderOf(value: unknown, fallback: number): number {
  * 站点会为同一档清晰度列出多个 CDN 镜像（`BILI-QN` 相同、`PATHWAY-ID` 不同），
  * 这里按 qn 合并：第一条作主地址，其余放进 `backups`，避免详情页出现重复线路。
  */
-export function parseMasterPlaylist(
+export async function parseMasterPlaylist(
   text: string,
   baseUrl: string,
-): LiveQuality[] {
-  if (!text.includes("#EXTM3U")) return [];
-  const lines = text.split(/\r?\n/);
+): Promise<LiveQuality[]> {
+  let playlist: Awaited<ReturnType<typeof hls.parse>>;
+  try {
+    playlist = await hls.parse(text, { baseUrl, includeSegments: false });
+  } catch (error) {
+    logWarn("解析直播播放列表失败", { error: errorText(error) });
+    return [];
+  }
+  if (playlist.type !== "master") return [];
   const qualities = new Map<string, LiveQuality>();
   let seen = 0;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]?.trim() ?? "";
-    if (!line.startsWith(STREAM_INF_PREFIX)) continue;
-    const attributes = parseStreamInf(line);
-    let target = "";
-    for (let next = index + 1; next < lines.length; next += 1) {
-      const candidate = lines[next]?.trim() ?? "";
-      if (!candidate || candidate.startsWith("#")) continue;
-      target = candidate;
-      break;
-    }
-    const url = absoluteUrl(target, baseUrl);
+  for (const variant of playlist.variants) {
+    const attributes = variant.attributes;
+    // 清单重定向时 hls.parse 已按最终地址展开，这里只做协议校验。
+    const url = httpsUrl(variant.url);
     if (!url) continue;
-
     seen += 1;
     const display = plainText(attributes["BILI-DISPLAY"]);
     const name = display || `线路 ${seen}`;
@@ -255,11 +212,12 @@ async function masterVariants(roomId: string): Promise<LiveQuality[]> {
   );
   if (!session) return [];
   const url = masterPlaylistUrl(roomId, session);
-  const text = await fetchText(url, {
+  const resource = await fetchTextResource(url, {
     referer: liveReferer(roomId),
     withSession: true,
   });
-  return parseMasterPlaylist(text, url);
+  // 重定向后以最终地址为基准解析相对路径。
+  return parseMasterPlaylist(resource.text, resource.finalUrl || url);
 }
 
 /** 旧接口的直连地址，作为 m3u8 不可用时的兜底：一条线路，其余地址当备用。 */

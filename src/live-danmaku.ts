@@ -3,8 +3,11 @@ import {
   cookies,
   type DanmakuStreamCleanup,
   type Episode,
+  type FrameOptions,
+  type FrameResult,
   type LiveDanmakuComment,
   SourceError,
+  bytes as sdkBytes,
   type WebSocketHandle,
   ws,
 } from "@plugscape/sdk";
@@ -12,7 +15,13 @@ import { config } from "./config.ts";
 import { CHROME_USER_AGENT, LIVE_SITE } from "./consts.ts";
 import { danmakuColorOf, danmakuModeOf, danmakuSizeOf } from "./danmaku.ts";
 import { biliRequest, requireData } from "./http.ts";
-import { errorText, logDebug, logInfo, logWarn } from "./logger.ts";
+import {
+  errorText,
+  isDebugEnabled,
+  logDebug,
+  logInfo,
+  logWarn,
+} from "./logger.ts";
 import { cookieValue } from "./session.ts";
 import { numericId, plainText, positiveNumber, textOf } from "./util.ts";
 
@@ -65,11 +74,35 @@ interface DanmuInfoData {
   host_list?: Array<{ host?: unknown; wss_port?: unknown }>;
 }
 
-interface RawPacket {
+/** 展开后的直播报文：`version` 为协议版本，`op` 为命令字。 */
+export interface LivePacket {
   version: number;
   op: number;
   body: Uint8Array;
 }
+
+/** B 站直播协议分包参数：16 字节固定头，包长含头，大端。 */
+const LIVE_FRAME_OPTIONS = {
+  headerSize: 16,
+  lengthOffset: 0,
+  lengthType: "uint32",
+  endian: "big",
+  lengthIncludesHeader: true,
+  headerLength: { offset: 4, type: "uint16" },
+  maxFrameSize: 1024 * 1024,
+} as const satisfies FrameOptions;
+
+/** 单条 WS 消息展开后最多交付多少个完整包。 */
+const MAX_PACKETS_PER_MESSAGE = 4096;
+
+/** 跨消息续接的直播分包器：不完整的尾部留到下一次 push。 */
+export interface LivePacketPump {
+  push(data: Uint8Array): Promise<LivePacket[]>;
+  reset(): void;
+}
+
+/** 调试详情构造计数：测试用它确认关闭调试后没有构造日志数据。 */
+export const debugStats = { packetDetails: 0 };
 
 function toBytes(data: string | Uint8Array): Uint8Array {
   return typeof data === "string" ? TEXT_ENCODER.encode(data) : data;
@@ -93,60 +126,90 @@ function encodePacket(
   return buffer;
 }
 
-function decodePackets(buffer: Uint8Array): RawPacket[] {
-  const packets: RawPacket[] = [];
-  const view = new DataView(
-    buffer.buffer,
-    buffer.byteOffset,
-    buffer.byteLength,
+function packetOf(frame: FrameResult["frames"][number]): LivePacket {
+  const header = new DataView(
+    frame.header.buffer,
+    frame.header.byteOffset,
+    frame.header.byteLength,
   );
-  let offset = 0;
-  while (offset + 16 <= buffer.length) {
-    const length = view.getUint32(offset);
-    const headerLength = view.getUint16(offset + 4);
-    const version = view.getUint16(offset + 6);
-    const op = view.getUint32(offset + 8);
-    // 长度异常时无法继续切分，丢弃剩余字节。
-    if (length < 16 || headerLength < 16 || offset + length > buffer.length) {
-      break;
+  return {
+    version: header.getUint16(6),
+    op: header.getUint32(8),
+    body: frame.body,
+  };
+}
+
+/**
+ * 展开压缩块。zlib/brotli 解压出的字节必须自己重新分包，不能和外层 WS 的
+ * 尾部拼接；压缩块里出现残包时丢弃这一块，不影响后续报文。
+ */
+async function expandFrames(
+  roomId: string,
+  frames: FrameResult["frames"],
+  depth: number,
+  state: { total: number },
+): Promise<LivePacket[]> {
+  if (depth > MAX_PACKET_DEPTH) return [];
+  const packets: LivePacket[] = [];
+  for (const frame of frames) {
+    const packet = packetOf(frame);
+    if (packet.version === VER_ZLIB || packet.version === VER_BROTLI) {
+      let inner: FrameResult;
+      try {
+        const decompressed = await compression.decompress(
+          packet.version === VER_ZLIB ? "zlib" : "brotli",
+          packet.body,
+        );
+        inner = await sdkBytes.splitFrames(decompressed, LIVE_FRAME_OPTIONS);
+      } catch (error) {
+        logWarn("直播弹幕压缩块解析失败", {
+          roomId,
+          error: errorText(error),
+        });
+        continue;
+      }
+      if (inner.remaining.length > 0) {
+        logWarn("直播弹幕压缩块分包不完整", {
+          roomId,
+          bytes: inner.remaining.length,
+        });
+        continue;
+      }
+      packets.push(
+        ...(await expandFrames(roomId, inner.frames, depth + 1, state)),
+      );
+      continue;
     }
-    packets.push({
-      version,
-      op,
-      body: buffer.subarray(offset + headerLength, offset + length),
-    });
-    offset += length;
+    state.total += 1;
+    if (state.total > MAX_PACKETS_PER_MESSAGE) {
+      throw new SourceError("LIMIT_EXCEEDED", "直播弹幕单次报文过多");
+    }
+    packets.push(packet);
   }
   return packets;
 }
 
-/** 展开压缩包：zlib/brotli 解压后可能是多条报文，需要递归切分。 */
-async function expandPackets(
-  buffer: Uint8Array,
-  depth = 0,
-): Promise<RawPacket[]> {
-  if (depth > MAX_PACKET_DEPTH) return [];
-  const packets: RawPacket[] = [];
-  for (const packet of decodePackets(buffer)) {
-    if (packet.version === VER_ZLIB) {
-      packets.push(
-        ...(await expandPackets(
-          await compression.decompress("zlib", packet.body),
-          depth + 1,
-        )),
-      );
-    } else if (packet.version === VER_BROTLI) {
-      packets.push(
-        ...(await expandPackets(
-          await compression.decompress("brotli", packet.body),
-          depth + 1,
-        )),
-      );
-    } else {
-      packets.push(packet);
-    }
-  }
-  return packets;
+/**
+ * 创建一个跨消息续接的分包器。WebSocket 数据可能只到达半个包头或半个正文，
+ * 未凑齐的部分通过 `bytes.splitFrames` 的 `remaining` 留到下一次 push。
+ */
+export function createLivePacketPump(roomId: string): LivePacketPump {
+  let remaining: Uint8Array = new Uint8Array(0);
+  return {
+    async push(data) {
+      const input =
+        remaining.length === 0
+          ? data
+          : await sdkBytes.concat([remaining, data]);
+      remaining = new Uint8Array(0);
+      const split = await sdkBytes.splitFrames(input, LIVE_FRAME_OPTIONS);
+      remaining = split.remaining;
+      return expandFrames(roomId, split.frames, 0, { total: 0 });
+    },
+    reset() {
+      remaining = new Uint8Array(0);
+    },
+  };
 }
 
 /**
@@ -381,6 +444,7 @@ export async function startLiveDanmaku(
 
   let closed = false;
   let handle: WebSocketHandle | undefined;
+  let packetPump: LivePacketPump | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let attempt = 0;
@@ -412,6 +476,8 @@ export async function startLiveDanmaku(
     if (smoothTimer !== undefined) clearTimeout(smoothTimer);
     smoothTimer = undefined;
     pending = [];
+    packetPump?.reset();
+    packetPump = undefined;
     const current = handle;
     handle = undefined;
     if (current) {
@@ -575,9 +641,15 @@ export async function startLiveDanmaku(
 
       handle = socket;
       authed = false;
+      // 每个 socket 独立分包，残留只属于当前连接。
+      const pump = createLivePacketPump(roomId);
+      packetPump = pump;
+      lastPacketAt = undefined;
       // 心跳要等鉴权回包 code=0 后才开始，重连计数也在那时清零。
       const sendHeartbeat = (): void => {
-        logDebug("直播弹幕心跳已发送", { roomId, at: Date.now() });
+        if (isDebugEnabled()) {
+          logDebug("直播弹幕心跳已发送", { roomId, at: Date.now() });
+        }
         void socket
           .send(encodePacket(OP_HEARTBEAT, HEARTBEAT_BODY))
           .catch((error: unknown) => {
@@ -596,46 +668,66 @@ export async function startLiveDanmaku(
 
       socket.onMessage(async (data) => {
         if (closed) return;
+        let packets: LivePacket[];
         try {
-          const packets = await expandPackets(toBytes(data));
-          const now = Date.now();
-          const gapMs =
-            lastPacketAt === undefined ? undefined : now - lastPacketAt;
-          lastPacketAt = now;
-          logDebug("直播弹幕收到报文", {
-            roomId,
-            packets: packets.length,
-            ops: packets.map((packet) => packet.op),
-            bytes: packets.map((packet) => packet.body.length),
-            gapMs,
-          });
-          if (gapMs !== undefined && gapMs >= DEBUG_PACKET_GAP_MS) {
-            logDebug("直播弹幕包间隔异常", { roomId, gapMs });
-          }
-          if (packets.length >= DEBUG_BACKLOG_PACKETS) {
-            logDebug("直播弹幕单次积压", {
+          packets = await pump.push(toBytes(data));
+        } catch (error) {
+          // 长度非法或超过限制时无法继续同步流，丢弃残留后交给重连恢复。
+          logWarn("直播弹幕分包失败", { roomId, error: errorText(error) });
+          pump.reset();
+          await socket.close(1002).catch(() => {});
+          return;
+        }
+        // 异步分包期间可能已经断线或切到新连接，旧结果不再交给宿主。
+        if (closed || handle !== socket) return;
+
+        try {
+          const debug = isDebugEnabled();
+          const now = debug ? Date.now() : 0;
+          if (debug) {
+            debugStats.packetDetails += 1;
+            const gapMs =
+              lastPacketAt === undefined ? undefined : now - lastPacketAt;
+            lastPacketAt = now;
+            logDebug("直播弹幕收到报文", {
               roomId,
               packets: packets.length,
-              bytes: packets.reduce(
-                (sum, packet) => sum + packet.body.length,
-                0,
-              ),
+              ops: packets.map((packet) => packet.op),
+              bytes: packets.map((packet) => packet.body.length),
+              gapMs,
             });
+            if (gapMs !== undefined && gapMs >= DEBUG_PACKET_GAP_MS) {
+              logDebug("直播弹幕包间隔异常", { roomId, gapMs });
+            }
+            if (packets.length >= DEBUG_BACKLOG_PACKETS) {
+              logDebug("直播弹幕单次积压", {
+                roomId,
+                packets: packets.length,
+                bytes: packets.reduce(
+                  (sum, packet) => sum + packet.body.length,
+                  0,
+                ),
+              });
+            }
           }
+
           const comments: LiveDanmakuComment[] = [];
           for (const packet of packets) {
             if (packet.op === OP_AUTH_REPLY) {
               if (authed) continue;
               const code = authCodeOf(packet.body);
-              logDebug("直播弹幕鉴权回包", {
-                roomId,
-                code: code ?? null,
-                authMs: authSentAt === undefined ? undefined : now - authSentAt,
-                connectMs:
-                  handshakeStartedAt === undefined
-                    ? undefined
-                    : now - handshakeStartedAt,
-              });
+              if (debug) {
+                logDebug("直播弹幕鉴权回包", {
+                  roomId,
+                  code: code ?? null,
+                  authMs:
+                    authSentAt === undefined ? undefined : now - authSentAt,
+                  connectMs:
+                    handshakeStartedAt === undefined
+                      ? undefined
+                      : now - handshakeStartedAt,
+                });
+              }
               if (code === 0) {
                 authed = true;
                 attempt = 0;
@@ -649,64 +741,75 @@ export async function startLiveDanmaku(
               continue;
             }
             if (packet.op === OP_HEARTBEAT_REPLY) {
-              logDebug("直播弹幕心跳回执", {
-                roomId,
-                popularity: popularityOf(packet.body) ?? packet.body.length,
-              });
+              if (debug) {
+                logDebug("直播弹幕心跳回执", {
+                  roomId,
+                  popularity: popularityOf(packet.body) ?? packet.body.length,
+                });
+              }
               continue;
             }
             if (packet.op !== OP_CMD) {
-              logDebug("直播弹幕未处理的 op", { roomId, op: packet.op });
+              if (debug) {
+                logDebug("直播弹幕未处理的 op", { roomId, op: packet.op });
+              }
               continue;
             }
             for (const message of decodeCmdPayload(packet.body)) {
               const added = commentsOf(message, comboCounts);
               if (added.length === 0) {
-                // 带上互动类命令的 sub-type，方便判断是否值得映射。
-                const data = message.data;
-                const detail =
-                  data && typeof data === "object"
-                    ? (data as Record<string, unknown>)
-                    : undefined;
-                const type = detail ? textOf(detail.type) : "";
-                const msgType = detail ? textOf(detail.msg_type) : "";
-                logDebug("直播弹幕未转换的命令", {
-                  roomId,
-                  cmd: cmdNameOf(message),
-                  ...(type ? { type } : {}),
-                  ...(msgType ? { msgType } : {}),
-                });
+                if (debug) {
+                  // 带上互动类命令的 sub-type，方便判断是否值得映射。
+                  const data = message.data;
+                  const detail =
+                    data && typeof data === "object"
+                      ? (data as Record<string, unknown>)
+                      : undefined;
+                  const type = detail ? textOf(detail.type) : "";
+                  const msgType = detail ? textOf(detail.msg_type) : "";
+                  logDebug("直播弹幕未转换的命令", {
+                    roomId,
+                    cmd: cmdNameOf(message),
+                    ...(type ? { type } : {}),
+                    ...(msgType ? { msgType } : {}),
+                  });
+                }
                 continue;
               }
-              logDebug("直播弹幕", {
-                roomId,
-                cmd: cmdNameOf(message),
-                comments: added.map((comment) => ({
-                  text: comment.text,
-                  mode: comment.mode,
-                  color: comment.color,
-                })),
-              });
-              for (const comment of added) {
-                // 正文直接进 message，宿主日志只显示 message 时也能看到弹幕内容。
-                logDebug(`直播弹幕：${comment.text}`, {
+              if (debug) {
+                const cmd = cmdNameOf(message);
+                logDebug("直播弹幕", {
                   roomId,
-                  cmd: cmdNameOf(message),
-                  mode: comment.mode,
-                  color: comment.color,
-                  size: comment.size,
+                  cmd,
+                  comments: added.map((comment) => ({
+                    text: comment.text,
+                    mode: comment.mode,
+                    color: comment.color,
+                  })),
                 });
+                for (const comment of added) {
+                  // 正文直接进 message，宿主日志只显示 message 时也能看到弹幕内容。
+                  logDebug(`直播弹幕：${comment.text}`, {
+                    roomId,
+                    cmd,
+                    mode: comment.mode,
+                    color: comment.color,
+                    size: comment.size,
+                  });
+                }
               }
               comments.push(...added);
             }
           }
           if (comments.length > 0 && !closed) {
             emittedTotal += comments.length;
-            logDebug("直播弹幕推送批次", {
-              roomId,
-              comments: comments.length,
-              total: emittedTotal,
-            });
+            if (debug) {
+              logDebug("直播弹幕推送批次", {
+                roomId,
+                comments: comments.length,
+                total: emittedTotal,
+              });
+            }
             if (!firstBatchLogged) {
               firstBatchLogged = true;
               logInfo("直播弹幕首批到达", {
@@ -725,6 +828,8 @@ export async function startLiveDanmaku(
       socket.onClose((code, reason) => {
         if (handle !== socket) return;
         handle = undefined;
+        pump.reset();
+        packetPump = undefined;
         scheduleReconnect(`code=${code} ${plainText(reason)}`);
       });
       socket.onError((message) => {

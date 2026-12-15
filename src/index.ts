@@ -17,7 +17,7 @@ import {
   MAIN_SITE,
   WARMUP_TIMEOUT_MS,
 } from "./consts.ts";
-import { getEpisodeDanmaku, warmDanmakuSchema } from "./danmaku.ts";
+import { getEpisodeDanmaku } from "./danmaku.ts";
 import { getDetail } from "./detail.ts";
 import { home } from "./home.ts";
 import { startLiveDanmaku } from "./live-danmaku.ts";
@@ -77,8 +77,6 @@ export default defineSource({
   async init() {
     await loadConfig();
     await restoreAccount();
-    // 弹幕描述集只在会话里加载一次，提前加载可以省掉首次播放的等待。
-    await warmDanmakuSchema();
     await warmUpSite();
     logInfo("哔哩哔哩插件初始化完成");
   },

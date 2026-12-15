@@ -1,6 +1,7 @@
 import type {
   DanmakuComment,
   Episode,
+  ProtoFields,
   ProtoObject,
   ProtoSchema,
 } from "@plugscape/sdk";
@@ -23,6 +24,24 @@ import { numericId, plainText, positiveNumber } from "./util.ts";
 /** 分片弹幕的描述集与消息名，来自 `proto/dm.proto`（protoc 生成 `proto/dm.pb`）。 */
 const DM_PROTO_ASSET = "proto/dm.pb";
 const DM_SEGMENT_MESSAGE = "bilibili.community.service.dm.v1.DmSegMobileReply";
+
+/** 只提取展示需要的字段；64 位 id 由 SDK 以十进制字符串返回。 */
+const DM_SEGMENT_FIELDS = {
+  elems: {
+    field: 1,
+    type: "message",
+    repeated: true,
+    fields: {
+      id: { field: 1, type: "int64" },
+      progress: { field: 2, type: "int32" },
+      mode: { field: 3, type: "int32" },
+      fontsize: { field: 4, type: "int32" },
+      color: { field: 5, type: "uint32" },
+      content: { field: 7, type: "string" },
+      idStr: { field: 12, type: "string" },
+    },
+  },
+} as const satisfies ProtoFields;
 
 let segmentSchema: ProtoSchema | undefined;
 let segmentSchemaLoading: Promise<ProtoSchema> | undefined;
@@ -49,15 +68,6 @@ async function danmakuSchema(): Promise<ProtoSchema> {
 export function resetDanmakuSchema(): void {
   segmentSchema = undefined;
   segmentSchemaLoading = undefined;
-}
-
-/** 初始化时预加载描述集，资源缺失能尽早暴露。 */
-export async function warmDanmakuSchema(): Promise<void> {
-  try {
-    await danmakuSchema();
-  } catch (error) {
-    logWarn("加载弹幕描述集失败", { error: errorText(error) });
-  }
 }
 
 /** 弹幕模式：1/2/3 滚动、4 底部、5 顶部；6 逆向、7/8/9 高级或代码弹幕不展示。 */
@@ -127,19 +137,29 @@ function commentOf(elem: ProtoObject): DanmakuComment | undefined {
 }
 
 /**
- * 解析一个弹幕分片。二进制由宿主执行 protobuf 解码，
- * 这里只取 `DmSegMobileReply.elems` 做字段映射。
+ * 解析一个弹幕分片。优先用 `protobuf.extract` 只取需要的字段；
+ * 字段预算超限时回退到描述集解码，同一份原始字节只解码一次。
  */
 export async function parseDanmakuSegment(
   bytes: Uint8Array,
 ): Promise<DanmakuComment[]> {
-  const schema = await danmakuSchema();
-  const reply = await schema.decode(DM_SEGMENT_MESSAGE, bytes);
-  const elems = Array.isArray(reply.elems) ? reply.elems : [];
+  let elems: ProtoObject[];
+  try {
+    const extracted = await protobuf.extract(bytes, DM_SEGMENT_FIELDS);
+    elems = extracted.elems as unknown as ProtoObject[];
+  } catch (error) {
+    if (!(error instanceof SourceError) || error.code !== "LIMIT_EXCEEDED") {
+      throw error;
+    }
+    // 提取规则有固定读取预算；超限时退回描述集解码，避免丢整片弹幕。
+    const schema = await danmakuSchema();
+    const reply = await schema.decode(DM_SEGMENT_MESSAGE, bytes);
+    elems = Array.isArray(reply.elems) ? (reply.elems as ProtoObject[]) : [];
+  }
   const comments: DanmakuComment[] = [];
   for (const elem of elems) {
     if (!elem || typeof elem !== "object" || Array.isArray(elem)) continue;
-    const comment = commentOf(elem as ProtoObject);
+    const comment = commentOf(elem);
     if (comment) comments.push(comment);
   }
   return comments;

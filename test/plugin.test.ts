@@ -11,7 +11,7 @@ import type {
   PlaybackDescriptor,
   SearchResult,
 } from "@plugscape/sdk";
-import { compression, SourceError } from "@plugscape/sdk";
+import { compression, protobuf, SourceError } from "@plugscape/sdk";
 import {
   createMockHost,
   type MockHost,
@@ -46,6 +46,8 @@ import {
   videoTracksOf,
 } from "../src/dash.ts";
 import source from "../src/index.ts";
+import { parseMasterPlaylist } from "../src/live.ts";
+import { createLivePacketPump, debugStats } from "../src/live-danmaku.ts";
 import { setDebugEnabled } from "../src/logger.ts";
 import { accountSession, setAccountSession } from "../src/session.ts";
 import { md5Hex, signQuery, wbiMixinKey } from "../src/wbi.ts";
@@ -451,8 +453,7 @@ const LOGGED_IN_SECRETS = {
 /* ------------------------------ 宿主替身 ------------------------------ */
 
 type Respond =
-  | MockResponse
-  | ((request: MockRequest, url: URL) => MockResponse);
+  MockResponse | ((request: MockRequest, url: URL) => MockResponse);
 type RouteTable = Record<string, Respond>;
 
 const BASE_ROUTES: RouteTable = {
@@ -555,9 +556,7 @@ function createHost(
     assets: { "proto/dm.pb": Uint8Array.of(0), ...options.assets },
     native: {
       "protobuf.load": () => 1,
-      "protobuf.decode": (args) => ({
-        elems: danmakuElemsOf(args[2] as Uint8Array),
-      }),
+      "protobuf.decode": () => ({ elems: DANMAKU_SEGMENTS[99] }),
       "protobuf.close": () => undefined,
       ...options.native,
     },
@@ -1276,6 +1275,167 @@ describe("详情", () => {
     }
   });
 
+  test("直播清单按 qn 合并镜像并展开相对地址", async () => {
+    const host = createMockHost();
+    try {
+      const master = [
+        "#EXTM3U",
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,CODECS="avc1.640032,mp4a.40.2",RESOLUTION=1920x1080,BILI-QN=10000,BILI-ORDER=0,BILI-DISPLAY="原画"',
+        "1080/index.m3u8",
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,BILI-QN=10000,BILI-ORDER=0,BILI-DISPLAY="原画"',
+        "//cdn2.example.com/live/1080.m3u8",
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,BILI-QN=250,BILI-ORDER=1,BILI-DISPLAY="高清"',
+        "?cdn=mirror",
+      ].join("\n");
+      const qualities = await parseMasterPlaylist(
+        master,
+        "https://cdn.example.com/live/abc/master.m3u8",
+      );
+      expect(qualities.map((item) => item.name)).toEqual(["原画", "高清"]);
+      expect(qualities[0]?.url).toBe(
+        "https://cdn.example.com/live/abc/1080/index.m3u8",
+      );
+      expect(qualities[0]?.backups).toEqual([
+        "https://cdn2.example.com/live/1080.m3u8",
+      ]);
+      // 仅查询串的 URI 相对清单本身解析。
+      expect(qualities[1]?.url).toBe(
+        "https://cdn.example.com/live/abc/master.m3u8?cdn=mirror",
+      );
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("非 master 清单和无效地址不产生清晰度", async () => {
+    const host = createMockHost();
+    try {
+      const media = await parseMasterPlaylist(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST",
+        "https://cdn.example.com/live/master.m3u8",
+      );
+      expect(media).toEqual([]);
+
+      const invalid = await parseMasterPlaylist(
+        [
+          "#EXTM3U",
+          "#EXT-X-STREAM-INF:BILI-QN=1",
+          "ftp://cdn.example.com/live/x.m3u8",
+        ].join("\n"),
+        "https://cdn.example.com/live/master.m3u8",
+      );
+      expect(invalid).toEqual([]);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("直播清单重定向后用最终地址展开相对路径", async () => {
+    const host = createHost({
+      "/xlive/play-gateway/master/url": {
+        text: [
+          "#EXTM3U",
+          '#EXT-X-STREAM-INF:BILI-QN=10000,BILI-ORDER=0,BILI-DISPLAY="原画"',
+          "hd.m3u8",
+        ].join("\n"),
+        finalUrl: "https://cdn.example.com/real/path/master.m3u8",
+      },
+    });
+    try {
+      const detail = await host.call<MediaDetail>(source, "getDetail", [
+        "live:778",
+      ]);
+      const extras = detail.episodes?.[0].extras as Record<string, unknown>;
+      expect(extras?.url).toBe("https://cdn.example.com/real/path/hd.m3u8");
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("master 不是多码率清单时回退直连 flv", async () => {
+    const host = createHost({
+      "/xlive/play-gateway/master/url": {
+        text: "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST",
+      },
+      "/room/v1/Room/playUrl": {
+        json: {
+          code: 0,
+          data: {
+            durl: [{ url: "https://cdn.example.com/live/fallback.flv" }],
+          },
+        },
+      },
+    });
+    try {
+      const detail = await host.call<MediaDetail>(source, "getDetail", [
+        "live:778",
+      ]);
+      expect(detail.episodes?.[0].title).toBe("原画");
+      const extras = detail.episodes?.[0].extras as Record<string, unknown>;
+      expect(extras?.url).toBe("https://cdn.example.com/live/fallback.flv");
+      expect(extras?.kind).toBe("flv");
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("大整数 ID 按字符串保留，页码等安全整数仍是数字", async () => {
+    const host = createHost({
+      "/x/web-interface/wbi/view": {
+        text: '{"code":0,"data":{"bvid":"BV1xx411c7mD","aid":9007199254740993,"cid":9001,"title":"大整数稿件","owner":{"mid":1234,"name":"UP"},"pages":[{"cid":9001,"page":1,"part":"正片","duration":600}]}}',
+      },
+    });
+    try {
+      const detail = await host.call<MediaDetail>(source, "getDetail", [
+        "BV1xx411c7mD",
+      ]);
+      const episode = detail.episodes?.[0];
+      // 超过 2^53 的 aid 不能被 Number 还原成 9007199254740992。
+      expect(episode?.extras?.aid).toBe("9007199254740993");
+      expect(episode?.index).toBe(1);
+      expect(episode?.title).toBe("正片");
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("响应不是 JSON 时返回解析错误", async () => {
+    const host = createHost({
+      "/x/web-interface/wbi/view": { text: "<html>blocked</html>" },
+    });
+    try {
+      const error = await captureError(() =>
+        host.call(source, "getDetail", ["BV1xx411c7mD"]),
+      );
+      expect(error.code).toBe("PARSE");
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("HTTP 状态归类为对应错误", async () => {
+    const cases = [
+      [401, "AUTH_REQUIRED"],
+      [403, "PERMISSION_DENIED"],
+      [404, "NOT_FOUND"],
+      [412, "RATE_LIMITED"],
+      [429, "RATE_LIMITED"],
+    ] as const;
+    for (const [status, code] of cases) {
+      const host = createHost({
+        "/x/web-interface/wbi/view": { status, text: "{}" },
+      });
+      try {
+        const error = await captureError(() =>
+          host.call(source, "getDetail", ["BV1xx411c7mD"]),
+        );
+        expect(error.code, `status=${status}`).toBe(code);
+      } finally {
+        host.restore();
+      }
+    }
+  });
+
   test("UP 主主页按页展示投稿并给出更多入口", async () => {
     const host = createHost();
     try {
@@ -1953,10 +2113,6 @@ describe("取流", () => {
  * 弹幕二进制由宿主解码，测试只关心解出来的结构：
  * 分片请求的 body 用首字节记分片号，`protobuf.decode` 桩按它返回对应内容。
  */
-function danmakuSegment(index: number): Uint8Array {
-  return Uint8Array.of(index);
-}
-
 /** 宿主解码后的 `DmSegMobileReply`，按分片号取 `elems`；99 号是字段映射用的样例。 */
 const DANMAKU_SEGMENTS: Record<number, Array<Record<string, unknown>>> = {
   99: [
@@ -1987,8 +2143,55 @@ const DANMAKU_SEGMENTS: Record<number, Array<Record<string, unknown>>> = {
   3: [{ id: "3000", progress: 100_000, mode: 1, content: "第 3 片" }],
 };
 
-function danmakuElemsOf(bytes: Uint8Array): Array<Record<string, unknown>> {
-  return DANMAKU_SEGMENTS[bytes[0] ?? 0] ?? [];
+/* ---- 测试内的最小 protobuf 编码：把样例写真实线格式，供 protobuf.extract 使用 ---- */
+
+function varintBytes(value: number): number[] {
+  const bytes: number[] = [];
+  let rest = value;
+  while (rest >= 0x80) {
+    bytes.push((rest & 0x7f) | 0x80);
+    rest >>>= 7;
+  }
+  bytes.push(rest);
+  return bytes;
+}
+
+function fieldTag(field: number, wire: number): number[] {
+  return varintBytes(field * 8 + wire);
+}
+
+function varintField(field: number, value: number): number[] {
+  return [...fieldTag(field, 0), ...varintBytes(value)];
+}
+
+function stringField(field: number, text: string): number[] {
+  const bytes = [...new TextEncoder().encode(text)];
+  return [...fieldTag(field, 2), ...varintBytes(bytes.length), ...bytes];
+}
+
+/** 把样例数据编成 `DmSegMobileReply` 字节。 */
+function danmakuSegment(index: number): Uint8Array {
+  const bytes: number[] = [];
+  for (const elem of DANMAKU_SEGMENTS[index] ?? []) {
+    const body: number[] = [];
+    if (elem.id !== undefined) body.push(...varintField(1, Number(elem.id)));
+    if (elem.progress !== undefined) {
+      body.push(...varintField(2, Number(elem.progress)));
+    }
+    if (elem.mode !== undefined)
+      body.push(...varintField(3, Number(elem.mode)));
+    if (elem.fontsize !== undefined) {
+      body.push(...varintField(4, Number(elem.fontsize)));
+    }
+    if (elem.color !== undefined) {
+      body.push(...varintField(5, Number(elem.color)));
+    }
+    if (elem.content !== undefined) {
+      body.push(...stringField(7, String(elem.content)));
+    }
+    bytes.push(...fieldTag(1, 2), ...varintBytes(body.length), ...body);
+  }
+  return Uint8Array.from(bytes);
 }
 
 describe("弹幕", () => {
@@ -2058,7 +2261,30 @@ describe("弹幕", () => {
     }
   });
 
-  test("描述集只加载一次并复用同一个句柄", async () => {
+  test("普通弹幕分片零读取描述集", async () => {
+    const reads: string[] = [];
+    const host = createHost(
+      {},
+      {
+        native: {
+          "assets.readBytes": (args) => {
+            reads.push(String(args[0]));
+            return Uint8Array.of(0);
+          },
+        },
+      },
+    );
+    try {
+      resetDanmakuSchema();
+      const comments = await parseDanmakuSegment(danmakuSegment(99));
+      expect(comments.length).toBe(3);
+      expect(reads).toEqual([]);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("提取超限时用原始字节回退描述集并复用句柄", async () => {
     const loads: Uint8Array[] = [];
     const decodes: string[] = [];
     const host = createHost(
@@ -2071,15 +2297,70 @@ describe("弹幕", () => {
           },
           "protobuf.decode": (args) => {
             decodes.push(String(args[1]));
-            return { elems: danmakuElemsOf(args[2] as Uint8Array) };
+            return { elems: DANMAKU_SEGMENTS[99] };
           },
         },
       },
     );
     try {
       resetDanmakuSchema();
-      // init 里预加载一次，之后两片都复用，不再读资源或重建句柄。
+      // 165 个元素各带 100 个未知字段，共 16500 项，超过 16384 的提取预算。
+      const elem = await protobuf.encodeRaw(
+        Array.from({ length: 100 }, (_, index) => ({
+          field: 100 + index,
+          type: "varint" as const,
+          value: 1,
+        })),
+      );
+      const big = await protobuf.encodeRaw(
+        Array.from({ length: 165 }, () => ({
+          field: 1,
+          type: "bytes" as const,
+          value: elem,
+        })),
+      );
+
+      const comments = await parseDanmakuSegment(big);
+      expect(comments.length).toBe(3);
+      expect(decodes).toEqual([
+        "bilibili.community.service.dm.v1.DmSegMobileReply",
+      ]);
+      expect(loads.length).toBe(1);
+
+      // 同一份字节再次解析：句柄复用，不再读描述集。
+      await parseDanmakuSegment(big);
+      expect(loads.length).toBe(1);
+      expect(decodes.length).toBe(2);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("超限回退时 init 不预热，首次回退才加载描述集", async () => {
+    const loads: Uint8Array[] = [];
+    const decodes: string[] = [];
+    const host = createHost(
+      {},
+      {
+        native: {
+          "protobuf.extract": () => {
+            throw new SourceError("LIMIT_EXCEEDED", "protobuf 字段预算超限");
+          },
+          "protobuf.load": (args) => {
+            loads.push(args[0] as Uint8Array);
+            return 7;
+          },
+          "protobuf.decode": (args) => {
+            decodes.push(String(args[1]));
+            return { elems: DANMAKU_SEGMENTS[99] };
+          },
+        },
+      },
+    );
+    try {
+      resetDanmakuSchema();
       await warm(host);
+      expect(loads.length).toBe(0);
       await parseDanmakuSegment(danmakuSegment(99));
       await parseDanmakuSegment(danmakuSegment(1));
       expect(loads.length).toBe(1);
@@ -2641,6 +2922,195 @@ describe("直播弹幕", () => {
     } finally {
       host.restore();
     }
+  });
+
+  test("分包器把任意字节切分还原成同样的报文", async () => {
+    const host = createMockHost();
+    try {
+      const first = livePacket(5, danmuMsgJson({ text: "半包一" }));
+      const second = livePacket(8, '{"code":0}');
+      // 放在更大缓冲区的中间，用带偏移的视图覆盖 byteOffset。
+      const padded = new Uint8Array(first.length + second.length + 8);
+      padded.set(new Uint8Array([...first, ...second]), 5);
+      const stream = padded.subarray(5, padded.length - 3);
+
+      const whole = await createLivePacketPump("test").push(stream);
+      expect(whole.map((packet) => packet.op)).toEqual([5, 8]);
+      const firstBody = new TextDecoder().decode(whole[0]?.body);
+      expect(firstBody).toBe(danmuMsgJson({ text: "半包一" }));
+      expect(new TextDecoder().decode(whole[1]?.body)).toBe('{"code":0}');
+
+      // 从 0 到总长度逐字节切开，两次 push 的结果应与整包一致。
+      for (let cut = 0; cut <= stream.length; cut += 1) {
+        const pump = createLivePacketPump("test");
+        const left = await pump.push(stream.subarray(0, cut));
+        const right = await pump.push(stream.subarray(cut));
+        const merged = [...left, ...right];
+        expect(
+          merged.map((packet) => packet.op),
+          `cut=${cut}`,
+        ).toEqual([5, 8]);
+        expect(new TextDecoder().decode(merged[0]?.body), `cut=${cut}`).toBe(
+          firstBody,
+        );
+        expect(new TextDecoder().decode(merged[1]?.body), `cut=${cut}`).toBe(
+          '{"code":0}',
+        );
+      }
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("压缩块跨消息切分后仍能解压出两条报文", async () => {
+    const host = createMockHost();
+    try {
+      const inner = new Uint8Array([
+        ...livePacket(5, danmuMsgJson({ text: "压缩一" })),
+        ...livePacket(5, danmuMsgJson({ text: "压缩二" })),
+      ]);
+      const compressed = await compression.compress("zlib", inner);
+      const packed = livePacket(5, compressed, 2);
+      const expected = [
+        danmuMsgJson({ text: "压缩一" }),
+        danmuMsgJson({ text: "压缩二" }),
+      ];
+
+      for (let cut = 0; cut <= packed.length; cut += 1) {
+        const pump = createLivePacketPump("test");
+        const left = await pump.push(packed.subarray(0, cut));
+        const right = await pump.push(packed.subarray(cut));
+        const merged = [...left, ...right];
+        expect(
+          merged.map((packet) => packet.op),
+          `cut=${cut}`,
+        ).toEqual([5, 5]);
+        expect(
+          merged.map((packet) => new TextDecoder().decode(packet.body)),
+          `cut=${cut}`,
+        ).toEqual(expected);
+      }
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("非法包长丢弃残留并报解析错误", async () => {
+    const host = createMockHost();
+    try {
+      const pump = createLivePacketPump("test");
+      // 长度字段为 8，小于固定包头 16 字节。
+      const bad = Uint8Array.of(
+        0,
+        0,
+        0,
+        8,
+        0,
+        16,
+        0,
+        1,
+        0,
+        0,
+        0,
+        5,
+        0,
+        0,
+        0,
+        1,
+      );
+      await expect(pump.push(bad)).rejects.toMatchObject({ code: "PARSE" });
+      // 失败后残留已清空，下一段完整报文仍可正常解析。
+      const packets = await pump.push(livePacket(8, '{"code":0}'));
+      expect(packets.map((packet) => packet.op)).toEqual([8]);
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("WebSocket 半包跨消息续接后按顺序交付", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory },
+    );
+    const comments: LiveDanmakuComment[] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => comments.push(...list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      const stream = new Uint8Array([
+        ...livePacket(5, danmuMsgJson({ text: "半包一" })),
+        ...livePacket(5, danmuMsgJson({ text: "半包二" })),
+      ]);
+      // 每 7 字节一段，覆盖半个长度字段、半个包头和正文中途。
+      for (let offset = 0; offset < stream.length; offset += 7) {
+        sockets.push({
+          type: "message",
+          data: stream.subarray(offset, Math.min(offset + 7, stream.length)),
+        });
+      }
+
+      await waitFor(() => comments.length >= 2, 3000, "半包弹幕");
+      expect(comments.map((comment) => comment.text)).toEqual([
+        "半包一",
+        "半包二",
+      ]);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("调试开关只影响调试日志，不影响弹幕与心跳", async () => {
+    async function run(debug: boolean) {
+      const sockets = createLiveSocketRecorder();
+      const host = createHost(
+        { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+        {
+          websocket: sockets.factory,
+          ...(debug ? { settings: { debug: "true" } } : {}),
+        },
+      );
+      const batches: LiveDanmakuComment[][] = [];
+      try {
+        await warm(host);
+        const cleanup = await startLiveStream((list) => batches.push(list));
+        await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+        sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+        await waitFor(() => sockets.sent.length >= 2, 3000, "首个心跳包");
+        sockets.push({
+          type: "message",
+          data: livePacket(5, danmuMsgJson({ text: "开关弹幕" })),
+        });
+        await waitFor(() => batches.flat().length >= 1, 3000, "开关弹幕");
+        await cleanup();
+        return {
+          texts: batches.flat().map((comment) => comment.text),
+          ops: sockets.sent.map((packet) => readLivePacket(packet).op),
+          debugLogs: host.log.entries.some((entry) =>
+            entry.message.includes("[调试]"),
+          ),
+        };
+      } finally {
+        host.restore();
+      }
+    }
+
+    debugStats.packetDetails = 0;
+    const off = await run(false);
+    // 关闭时只执行一次报文处理，但没有构造调试详情。
+    expect(debugStats.packetDetails).toBe(0);
+    expect(off.debugLogs).toBe(false);
+
+    debugStats.packetDetails = 0;
+    const on = await run(true);
+    expect(debugStats.packetDetails).toBeGreaterThan(0);
+    expect(on.debugLogs).toBe(true);
+
+    expect(off.texts).toEqual(on.texts);
+    expect(off.ops).toEqual(on.ops);
   });
 
   test("超级留言、合并弹幕与直播状态都转为宿主弹幕", async () => {
