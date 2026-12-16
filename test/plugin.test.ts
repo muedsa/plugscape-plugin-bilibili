@@ -30,9 +30,7 @@ import {
   CODEC_OPTIONS,
   DEFAULT_CODEC,
   DEFAULT_QUALITY,
-  DEFAULT_SMOOTH,
   QUALITY_OPTIONS,
-  SMOOTH_OPTIONS,
 } from "../src/consts.ts";
 import {
   parseDanmakuSegment,
@@ -602,7 +600,6 @@ beforeEach(() => {
   config.codec = DEFAULT_CODEC;
   config.reportHistory = "off";
   config.debug = false;
-  config.smoothMs = DEFAULT_SMOOTH;
   setDebugEnabled(false);
 });
 
@@ -621,13 +618,7 @@ describe("插件清单", () => {
       [ACCOUNT_PAGE_ID, "popular", "recommend"].sort(),
     );
     const settings = manifest.settings.map((setting) => setting.key).sort();
-    expect(settings).toEqual([
-      "codec",
-      "debug",
-      "quality",
-      "reportHistory",
-      "smooth",
-    ]);
+    expect(settings).toEqual(["codec", "debug", "quality", "reportHistory"]);
   });
 
   test("清晰度选项与代码里的取值表一致", () => {
@@ -708,19 +699,6 @@ describe("初始化", () => {
     );
   });
 
-  test("平滑选项与代码里的取值表一致", () => {
-    const smooth = manifest.settings.find(
-      (setting) => setting.key === "smooth",
-    );
-    expect(smooth?.default).toBe(String(DEFAULT_SMOOTH));
-    expect(smooth?.options?.map((option) => option.value)).toEqual(
-      SMOOTH_OPTIONS.map((option) => option.value),
-    );
-    expect(smooth?.options?.map((option) => option.label)).toEqual(
-      SMOOTH_OPTIONS.map((option) => option.label),
-    );
-  });
-
   test("读取设置并预热站点", async () => {
     const host = createHost(
       {},
@@ -730,7 +708,6 @@ describe("初始化", () => {
           codec: "avc",
           reportHistory: "start",
           debug: "true",
-          smooth: "200",
         },
       },
     );
@@ -740,7 +717,6 @@ describe("初始化", () => {
       expect(config.codec).toBe("avc");
       expect(config.reportHistory).toBe("start");
       expect(config.debug).toBe(true);
-      expect(config.smoothMs).toBe(200);
       expect(
         host.log.entries.some((entry) => entry.message.includes("初始化完成")),
       ).toBe(true);
@@ -758,7 +734,6 @@ describe("初始化", () => {
           quality: "999",
           codec: "vp9",
           reportHistory: "unknown",
-          smooth: "33",
         },
       },
     );
@@ -768,7 +743,6 @@ describe("初始化", () => {
       expect(config.codec).toBe(DEFAULT_CODEC);
       expect(config.reportHistory).toBe("off");
       expect(config.debug).toBe(false);
-      expect(config.smoothMs).toBe(DEFAULT_SMOOTH);
     } finally {
       host.restore();
     }
@@ -2521,30 +2495,48 @@ function danmuMsgJson(input: {
   mode?: number;
   color?: number;
   size?: number;
+  /** 存在时在 info[0][13] 里放表情元数据对象。 */
+  emoticon?: { unique?: string };
+  /** 存在时在 info[0][15].extra 里放二次编码 JSON 的冗余标记。 */
+  extra?: { dmType?: number; unique?: string };
 }): string {
+  const property: unknown[] = [
+    0,
+    input.mode ?? 1,
+    input.size ?? 25,
+    input.color ?? 16777215,
+    1790000000,
+    0,
+    0,
+    "",
+    0,
+    0,
+    0,
+    "",
+    0,
+    input.emoticon
+      ? {
+          emoticon_unique: input.emoticon.unique ?? "official_332",
+          url: "https://i0.hdslb.com/bfs/live/emote.png",
+          width: 120,
+          height: 120,
+          bulge_display: 0,
+        }
+      : "{}",
+    "{}",
+  ];
+  if (input.extra) {
+    property[15] = {
+      extra: JSON.stringify({
+        dm_type: input.extra.dmType ?? 0,
+        emoticon_unique: input.extra.unique ?? "",
+        content: input.text,
+      }),
+    };
+  }
   return JSON.stringify({
     cmd: "DANMU_MSG:4:0:2:2:2:0",
-    info: [
-      [
-        0,
-        input.mode ?? 1,
-        input.size ?? 25,
-        input.color ?? 16777215,
-        1790000000,
-        0,
-        0,
-        "",
-        0,
-        0,
-        0,
-        "",
-        0,
-        "{}",
-        "{}",
-      ],
-      input.text,
-      [0, "观众甲", 0, 0, 0, 0, 0],
-    ],
+    info: [property, input.text, [0, "观众甲", 0, 0, 0, 0, 0]],
   });
 }
 
@@ -2778,35 +2770,48 @@ describe("直播弹幕", () => {
           message.includes("调试] 直播弹幕未转换的命令"),
         ),
       ).toBe(true);
+
+      const detailsOf = (label: string) =>
+        host.log.entries
+          .filter((entry) => entry.message.includes(`调试] ${label}`))
+          .map(
+            (entry) =>
+              JSON.parse(
+                entry.message.slice(entry.message.indexOf("{")),
+              ) as Record<string, unknown>,
+          );
+      const received = detailsOf("直播弹幕收到报文");
+      const pushed = detailsOf("直播弹幕推送批次");
+      expect(received.length).toBeGreaterThan(0);
+      expect(pushed.length).toBeGreaterThan(0);
+      for (const entry of received) {
+        expect(typeof entry.receivedAt).toBe("number");
+        expect(entry.receivedAt as number).toBeGreaterThan(0);
+      }
+      const receivedTimes = new Set(received.map((entry) => entry.receivedAt));
+      for (const entry of pushed) {
+        // emit 日志里的收到时间必须对应某条真实收到的报文。
+        expect(receivedTimes.has(entry.receivedAt)).toBe(true);
+        expect(typeof entry.emittedAt).toBe("number");
+        expect(typeof entry.latencyMs).toBe("number");
+        expect(entry.emittedAt as number).toBeGreaterThanOrEqual(
+          entry.receivedAt as number,
+        );
+        expect(entry.latencyMs).toBe(
+          (entry.emittedAt as number) - (entry.receivedAt as number),
+        );
+      }
       await cleanup();
     } finally {
       host.restore();
     }
   });
 
-  /** 推一批包含多条 DANMU_MSG 的 zlib 消息，模拟服务端攒批。 */
-  async function pushDanmakuBatch(
-    sockets: ReturnType<typeof createLiveSocketRecorder>,
-    texts: string[],
-    mode?: number,
-  ): Promise<void> {
-    const inner = new Uint8Array(
-      texts.flatMap((text) => [
-        ...livePacket(
-          5,
-          danmuMsgJson(mode === undefined ? { text } : { text, mode }),
-        ),
-      ]),
-    );
-    const compressed = await compression.compress("zlib", inner);
-    sockets.push({ type: "message", data: livePacket(5, compressed, 2) });
-  }
-
-  test("平滑模式把同一批弹幕错峰交给宿主", async () => {
+  test("每解析出一条弹幕就立即交给宿主，不等同批其它弹幕", async () => {
     const sockets = createLiveSocketRecorder();
     const host = createHost(
       { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
-      { websocket: sockets.factory, settings: { smooth: "100" } },
+      { websocket: sockets.factory },
     );
     const batches: LiveDanmakuComment[][] = [];
     try {
@@ -2815,109 +2820,125 @@ describe("直播弹幕", () => {
       await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
       sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
 
-      await pushDanmakuBatch(sockets, ["平滑1", "平滑2", "平滑3", "平滑4"]);
-      await waitFor(() => batches.flat().length >= 4, 3000, "平滑后的弹幕");
-      // 同一批不再一次全给宿主，而是分多个 tick 错峰发射。
-      expect(batches.length).toBeGreaterThan(1);
-      expect(
-        batches.flatMap((batch) => batch.map((item) => item.text)),
-      ).toEqual(["平滑1", "平滑2", "平滑3", "平滑4"]);
-      await cleanup();
-    } finally {
-      host.restore();
-    }
-  });
-
-  test("首批弹幕立即发射，固定弹幕不参与平滑", async () => {
-    const sockets = createLiveSocketRecorder();
-    const host = createHost(
-      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
-      { websocket: sockets.factory, settings: { smooth: "200" } },
-    );
-    const batches: LiveDanmakuComment[][] = [];
-    try {
-      await warm(host);
-      const cleanup = await startLiveStream((list) => batches.push(list));
-      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
-      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
-
-      const pushedAt = Date.now();
       const inner = new Uint8Array([
-        ...livePacket(5, danmuMsgJson({ text: "顶部公告", mode: 5 })),
-        ...livePacket(5, danmuMsgJson({ text: "滚动1" })),
-        ...livePacket(5, danmuMsgJson({ text: "滚动2" })),
-        ...livePacket(5, danmuMsgJson({ text: "滚动3" })),
+        ...livePacket(5, danmuMsgJson({ text: "直达1" })),
+        ...livePacket(5, danmuMsgJson({ text: "直达2" })),
+        ...livePacket(5, danmuMsgJson({ text: "直达3" })),
       ]);
+      const compressed = await compression.compress("zlib", inner);
+      const pushedAt = Date.now();
+      sockets.push({ type: "message", data: livePacket(5, compressed, 2) });
+
+      await waitFor(() => batches.flat().length >= 3, 3000, "直达弹幕");
+      // 每条弹幕解析出来就单独 emit，不攒到整批结束；也没有额外延迟。
+      expect(Date.now() - pushedAt).toBeLessThan(250);
+      expect(batches.length).toBe(3);
+      expect(batches.every((batch) => batch.length === 1)).toBe(true);
+      expect(batches.flat().map((item) => item.text)).toEqual([
+        "直达1",
+        "直达2",
+        "直达3",
+      ]);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("同一包内多条命令逐条解析并立即交给宿主", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory },
+    );
+    const batches: LiveDanmakuComment[][] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => batches.push(list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      // 同一个 op=5 包体里用控制字符分隔多条命令。
+      const body = [
+        danmuMsgJson({ text: "同包甲" }),
+        danmuMsgJson({ text: "同包乙" }),
+        danmuMsgJson({ text: "同包丙" }),
+      ].join("\u0000");
+      sockets.push({ type: "message", data: livePacket(5, body) });
+
+      await waitFor(() => batches.flat().length >= 3, 3000, "同包弹幕");
+      expect(batches.length).toBe(3);
+      expect(batches.flat().map((item) => item.text)).toEqual([
+        "同包甲",
+        "同包乙",
+        "同包丙",
+      ]);
+      await cleanup();
+    } finally {
+      host.restore();
+    }
+  });
+
+  test("表情弹幕的表情名补上方括号，普通弹幕保持原文", async () => {
+    const sockets = createLiveSocketRecorder();
+    const host = createHost(
+      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
+      { websocket: sockets.factory },
+    );
+    const comments: LiveDanmakuComment[] = [];
+    try {
+      await warm(host);
+      const cleanup = await startLiveStream((list) => comments.push(...list));
+      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
+      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
+
+      const cases: Array<[string, string]> = [
+        // info[0][13] 带 emoticon_unique 的普通表情弹幕。
+        [danmuMsgJson({ text: "冲鸭", emoticon: {} }), "[冲鸭]"],
+        // 只在 info[0][15].extra 里带冗余标记的新版本。
+        [
+          danmuMsgJson({
+            text: "打call",
+            extra: { dmType: 1, unique: "official_348" },
+          }),
+          "[打call]",
+        ],
+        [danmuMsgJson({ text: "普通弹幕" }), "普通弹幕"],
+        // 老式小表情的正文本来就有中括号，不重复加。
+        [danmuMsgJson({ text: "[委屈]" }), "[委屈]"],
+        [
+          danmuMsgJson({ text: "空表情标识", emoticon: { unique: "" } }),
+          "空表情标识",
+        ],
+        [
+          danmuMsgJson({
+            text: "dm_type 不对",
+            extra: { dmType: 0, unique: "official_999" },
+          }),
+          "dm_type 不对",
+        ],
+        [
+          danmuMsgJson({ text: "缺表情标识", extra: { dmType: 1 } }),
+          "缺表情标识",
+        ],
+        [
+          danmuMsgJson({
+            text: "[已带括号]",
+            extra: { dmType: 1, unique: "official_1" },
+          }),
+          "[已带括号]",
+        ],
+      ];
+      const inner = new Uint8Array(
+        cases.flatMap(([message]) => [...livePacket(5, message)]),
+      );
       const compressed = await compression.compress("zlib", inner);
       sockets.push({ type: "message", data: livePacket(5, compressed, 2) });
 
-      await waitFor(() => batches.length > 0, 3000, "首批弹幕");
-      // 间隔是 200ms，首批不应等 tick。
-      expect(Date.now() - pushedAt).toBeLessThan(190);
-      // 固定弹幕（top）直接发射，不进入滚动弹幕的错峰队列。
-      expect(batches[0].map((item) => item.mode)).toEqual(["top"]);
-
-      await waitFor(() => batches.flat().length >= 4, 3000, "平滑后的滚动弹幕");
-      expect(
-        batches.flatMap((batch) => batch.map((item) => item.text)),
-      ).toEqual(["顶部公告", "滚动1", "滚动2", "滚动3"]);
-      expect(batches.length).toBeGreaterThan(1);
-      await cleanup();
-    } finally {
-      host.restore();
-    }
-  });
-
-  test("平滑积压时单批最多 2 条", async () => {
-    const sockets = createLiveSocketRecorder();
-    const host = createHost(
-      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
-      { websocket: sockets.factory, settings: { smooth: "100" } },
-    );
-    const batches: LiveDanmakuComment[][] = [];
-    try {
-      await warm(host);
-      const cleanup = await startLiveStream((list) => batches.push(list));
-      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
-      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
-
-      const texts = Array.from(
-        { length: 20 },
-        (_, index) => `批量${index + 1}`,
+      await waitFor(() => comments.length >= cases.length, 3000, "表情弹幕");
+      expect(comments.map((comment) => comment.text)).toEqual(
+        cases.map(([, expected]) => expected),
       );
-      await pushDanmakuBatch(sockets, texts);
-      await waitFor(() => batches.flat().length >= 20, 5000, "积压弹幕");
-
-      expect(batches.every((batch) => batch.length <= 2)).toBe(true);
-      expect(batches[0].map((item) => item.text)).toEqual(["批量1"]);
-      await cleanup();
-    } finally {
-      host.restore();
-    }
-  });
-
-  test("关闭平滑时整批实时交给宿主", async () => {
-    const sockets = createLiveSocketRecorder();
-    const host = createHost(
-      { "/xlive/web-room/v1/index/getDanmuInfo": { json: DANMU_INFO } },
-      { websocket: sockets.factory, settings: { smooth: "0" } },
-    );
-    const batches: LiveDanmakuComment[][] = [];
-    try {
-      await warm(host);
-      const cleanup = await startLiveStream((list) => batches.push(list));
-      await waitFor(() => sockets.sent.length > 0, 3000, "弹幕鉴权包");
-      sockets.push({ type: "message", data: livePacket(8, '{"code":0}') });
-
-      await pushDanmakuBatch(sockets, ["实时1", "实时2", "实时3", "实时4"]);
-      await waitFor(() => batches.flat().length >= 4, 3000, "实时弹幕");
-      expect(batches.length).toBe(1);
-      expect(batches[0].map((item) => item.text)).toEqual([
-        "实时1",
-        "实时2",
-        "实时3",
-        "实时4",
-      ]);
       await cleanup();
     } finally {
       host.restore();

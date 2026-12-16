@@ -4,9 +4,7 @@ import {
   type CodecPreference,
   DEFAULT_CODEC,
   DEFAULT_QUALITY,
-  DEFAULT_SMOOTH,
   SUPPORTED_QUALITIES,
-  SUPPORTED_SMOOTH,
 } from "./consts.ts";
 import { errorText, logWarn, setDebugEnabled } from "./logger.ts";
 
@@ -22,8 +20,6 @@ export interface PluginConfig {
   reportHistory: ReportMode;
   /** 调试模式：输出弹幕协议、选轨、请求耗时等细节日志。 */
   debug: boolean;
-  /** 直播弹幕错峰发射间隔（毫秒），0 表示关闭平滑。 */
-  smoothMs: number;
 }
 
 export const config: PluginConfig = {
@@ -31,7 +27,6 @@ export const config: PluginConfig = {
   codec: DEFAULT_CODEC,
   reportHistory: "off",
   debug: false,
-  smoothMs: DEFAULT_SMOOTH,
 };
 
 function normalizeQuality(value: string | null): number {
@@ -49,30 +44,22 @@ function normalizeReportMode(value: string | null): ReportMode {
   return value === "start" || value === "end" ? value : "off";
 }
 
-function normalizeSmooth(value: string | null): number {
-  const smooth = Number(value);
-  return SUPPORTED_SMOOTH.includes(smooth) ? smooth : DEFAULT_SMOOTH;
-}
-
 /** 在插件 init 中读取宿主保存的设置。缺失的键回退到默认值。 */
 export async function loadConfig(): Promise<void> {
   try {
-    const [quality, codec, reportHistory, debug, smooth] = await Promise.all([
+    const [quality, codec, reportHistory, debug] = await Promise.all([
       settings.get("quality"),
       settings.get("codec"),
       settings.get("reportHistory"),
       settings.get("debug"),
-      settings.get("smooth"),
     ]);
     config.quality = normalizeQuality(quality);
     config.codec = normalizeCodec(codec);
     config.reportHistory = normalizeReportMode(reportHistory);
     config.debug = debug === "true";
-    config.smoothMs = normalizeSmooth(smooth);
   } catch (error) {
     // 设置读取失败时沿用默认值，不阻塞插件使用。
     config.debug = false;
-    config.smoothMs = DEFAULT_SMOOTH;
     logWarn("读取插件设置失败，使用默认值", { error: errorText(error) });
   }
   setDebugEnabled(config.debug);

@@ -131,18 +131,3 @@ export const CODEC_OPTIONS = [
 export type CodecPreference = (typeof CODEC_OPTIONS)[number]["value"];
 /** 默认 HEVC：同清晰度下比 AVC 省码率，主流播放器都已支持。 */
 export const DEFAULT_CODEC: CodecPreference = "hevc";
-
-/**
- * 直播弹幕平滑档位：服务端约每秒攒一批推下来，整批同一时刻交给宿主渲染器会
- * 挤在同一批轨道上、排不下的被丢弃。按更小间隔逐条错峰发射能明显缓解。
- */
-export const SMOOTH_OPTIONS = [
-  { label: "关闭（实时）", value: "0" },
-  { label: "100ms", value: "100" },
-  { label: "200ms", value: "200" },
-] as const;
-export const SUPPORTED_SMOOTH: readonly number[] = SMOOTH_OPTIONS.map(
-  (option) => Number(option.value),
-);
-/** 默认 100ms：一批 5 条也只需 0.5 秒，观感连续且延迟可接受。 */
-export const DEFAULT_SMOOTH = 100;

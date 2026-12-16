@@ -131,17 +131,6 @@
       "default": "false"
     },
     {
-      "key": "smooth",
-      "type": "select",
-      "label": "直播弹幕平滑",
-      "default": "100",
-      "options": [
-        { "label": "关闭（实时）", "value": "0" },
-        { "label": "100ms", "value": "100" },
-        { "label": "200ms", "value": "200" }
-      ]
-    },
-    {
       "key": "reportHistory",
       "type": "select",
       "label": "播放历史上报",

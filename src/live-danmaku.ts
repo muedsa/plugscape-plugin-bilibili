@@ -11,7 +11,6 @@ import {
   type WebSocketHandle,
   ws,
 } from "@plugscape/sdk";
-import { config } from "./config.ts";
 import { CHROME_USER_AGENT, LIVE_SITE } from "./consts.ts";
 import { danmakuColorOf, danmakuModeOf, danmakuSizeOf } from "./danmaku.ts";
 import { biliRequest, requireData } from "./http.ts";
@@ -58,12 +57,6 @@ const MAX_COMBO_BURST = 20;
 /** 调试用阈值：两包间隔超过 10 秒或单次解出 10 个包时各记一条。 */
 const DEBUG_PACKET_GAP_MS = 10_000;
 const DEBUG_BACKLOG_PACKETS = 10;
-/** 平滑队列上限：溢出时丢最旧的，避免长时间卡顿后补发一大坨。 */
-const SMOOTH_QUEUE_LIMIT = 240;
-/** 每个 tick 最多交给宿主几条：批次越小，宿主越不会在同一时刻抢轨道。 */
-const SMOOTH_MAX_PER_TICK = 2;
-/** 目标排空时长：积压时按这个时间均摊，队列再长也不超过单次上限。 */
-const SMOOTH_TARGET_MS = 800;
 
 const CMD_SEPARATOR_MAX_CODE = 0x1f;
 const TEXT_ENCODER = new TextEncoder();
@@ -231,22 +224,22 @@ function splitCommandText(text: string): string[] {
   return parts;
 }
 
-/** 解析一个命令包里的所有 JSON 消息。 */
-function decodeCmdPayload(body: Uint8Array): Array<Record<string, unknown>> {
-  const messages: Array<Record<string, unknown>> = [];
+/** 逐个产出命令体里的 JSON，解析出一条就能立即交给下游，不必等整包解完。 */
+function* decodeCmdPayload(
+  body: Uint8Array,
+): Generator<Record<string, unknown>> {
   for (const part of splitCommandText(TEXT_DECODER.decode(body))) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     try {
       const parsed = JSON.parse(trimmed) as unknown;
       if (parsed && typeof parsed === "object") {
-        messages.push(parsed as Record<string, unknown>);
+        yield parsed as Record<string, unknown>;
       }
     } catch {
       // 无法解析的片段直接忽略，不影响同一包内的其他消息。
     }
   }
-  return messages;
 }
 
 /** 心跳回执（op=3）的 body 是 4 字节大端 int，表示人气值。 */
@@ -280,6 +273,49 @@ function parseHexColor(value: unknown): number | undefined {
   return Number.parseInt(text, 16);
 }
 
+/**
+ * 判断 DANMU_MSG 是否为表情弹幕。有表情时 `info[0][13]` 是带非空
+ * `emoticon_unique` 的对象，无表情时是字符串 `"{}"`；部分版本还会在
+ * `info[0][15].extra`（二次编码 JSON）里带同一份标记。
+ */
+function isEmoticonDanmaku(message: Record<string, unknown>): boolean {
+  const info = message.info;
+  if (!Array.isArray(info)) return false;
+  const property = Array.isArray(info[0]) ? info[0] : [];
+  const meta = property[13];
+  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+    if (plainText((meta as Record<string, unknown>).emoticon_unique)) {
+      return true;
+    }
+  }
+  const payload = property[15];
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return false;
+  }
+  const extra = (payload as Record<string, unknown>).extra;
+  // 先用字符串判断挡掉绝大多数普通弹幕，避免逐条解析二次编码 JSON。
+  if (typeof extra !== "string" || !/"dm_type"\s*:\s*1\b/.test(extra)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(extra) as {
+      dm_type?: unknown;
+      emoticon_unique?: unknown;
+    };
+    return (
+      Number(parsed.dm_type) === 1 &&
+      plainText(parsed.emoticon_unique).length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** 表情弹幕的正文是裸表情名，显示时补上方括号（已有的不重复加）。 */
+function bracketEmoticonName(text: string): string {
+  return text.startsWith("[") && text.endsWith("]") ? text : `[${text}]`;
+}
+
 function normalDanmaku(
   message: Record<string, unknown>,
 ): LiveDanmakuComment | undefined {
@@ -292,9 +328,12 @@ function normalDanmaku(
   if (!mode) return undefined;
   const color = danmakuColorOf(property[3]);
   const size = danmakuSizeOf(property[2]);
+  const displayText = isEmoticonDanmaku(message)
+    ? bracketEmoticonName(text)
+    : text;
   return {
     mode,
-    text,
+    text: displayText,
     ...(color === undefined ? {} : { color }),
     ...(size === undefined ? {} : { size }),
   };
@@ -457,9 +496,6 @@ export async function startLiveDanmaku(
   let handshakeStartedAt: number | undefined;
   let authSentAt: number | undefined;
   let lastPacketAt: number | undefined;
-  /** 平滑发射队列：服务端整批到达时按设置间隔逐条交给宿主。 */
-  let pending: LiveDanmakuComment[] = [];
-  let smoothTimer: ReturnType<typeof setTimeout> | undefined;
   const comboCounts = new Map<string, number>();
 
   const clearTimers = (): void => {
@@ -473,9 +509,6 @@ export async function startLiveDanmaku(
     if (closed) return;
     closed = true;
     clearTimers();
-    if (smoothTimer !== undefined) clearTimeout(smoothTimer);
-    smoothTimer = undefined;
-    pending = [];
     packetPump?.reset();
     packetPump = undefined;
     const current = handle;
@@ -511,72 +544,6 @@ export async function startLiveDanmaku(
         scheduleReconnect("重连失败");
       });
     }, delay);
-  };
-
-  /** 队列按 tick 排空：按 800ms 目标均摊，且单次不超过 2 条。 */
-  const pumpSmooth = (): void => {
-    if (smoothTimer !== undefined || closed) return;
-    const interval = config.smoothMs;
-    if (interval <= 0) {
-      if (pending.length > 0) {
-        const batch = pending;
-        pending = [];
-        emit(batch);
-      }
-      return;
-    }
-    smoothTimer = setTimeout(() => {
-      smoothTimer = undefined;
-      if (closed || pending.length === 0) return;
-      const ticksLeft = Math.max(1, Math.floor(SMOOTH_TARGET_MS / interval));
-      const count = Math.min(
-        SMOOTH_MAX_PER_TICK,
-        Math.max(1, Math.ceil(pending.length / ticksLeft)),
-      );
-      const batch = pending.splice(0, count);
-      logDebug("直播弹幕平滑发射", {
-        roomId,
-        comments: batch.length,
-        queued: pending.length,
-      });
-      try {
-        emit(batch);
-      } catch (error) {
-        logWarn("直播弹幕平滑发射失败", {
-          roomId,
-          error: errorText(error),
-        });
-      }
-      if (pending.length > 0) pumpSmooth();
-    }, interval);
-  };
-
-  /**
-   * 交给宿主的入口：关闭平滑时整批实时发射；否则固定/系统弹幕立即发
-   * （独立轨道且有停留时长），滚动弹幕排队错峰，队列原本为空时首条立即发。
-   */
-  const deliver = (batch: LiveDanmakuComment[]): void => {
-    if (closed || batch.length === 0) return;
-    if (config.smoothMs <= 0) {
-      emit(batch);
-      return;
-    }
-    const immediate = batch.filter((comment) => comment.mode !== "scroll");
-    const scrolling = batch.filter((comment) => comment.mode === "scroll");
-    if (immediate.length > 0) emit(immediate);
-    if (scrolling.length === 0) return;
-    const wasEmpty = pending.length === 0;
-    pending.push(...scrolling);
-    if (pending.length > SMOOTH_QUEUE_LIMIT) {
-      const dropped = pending.length - SMOOTH_QUEUE_LIMIT;
-      pending = pending.slice(dropped);
-      logDebug("直播弹幕平滑队列溢出", { roomId, dropped });
-    }
-    if (wasEmpty) {
-      const first = pending.shift();
-      if (first) emit([first]);
-    }
-    if (pending.length > 0) pumpSmooth();
   };
 
   const connect = async (): Promise<void> => {
@@ -668,6 +635,9 @@ export async function startLiveDanmaku(
 
       socket.onMessage(async (data) => {
         if (closed) return;
+        const debug = isDebugEnabled();
+        // 收到 WebSocket 消息的本地毫秒时间；调试时与后续 emit 时间对照。
+        const receivedAt = debug ? Date.now() : 0;
         let packets: LivePacket[];
         try {
           packets = await pump.push(toBytes(data));
@@ -682,7 +652,6 @@ export async function startLiveDanmaku(
         if (closed || handle !== socket) return;
 
         try {
-          const debug = isDebugEnabled();
           const now = debug ? Date.now() : 0;
           if (debug) {
             debugStats.packetDetails += 1;
@@ -695,6 +664,7 @@ export async function startLiveDanmaku(
               ops: packets.map((packet) => packet.op),
               bytes: packets.map((packet) => packet.body.length),
               gapMs,
+              receivedAt,
             });
             if (gapMs !== undefined && gapMs >= DEBUG_PACKET_GAP_MS) {
               logDebug("直播弹幕包间隔异常", { roomId, gapMs });
@@ -711,7 +681,6 @@ export async function startLiveDanmaku(
             }
           }
 
-          const comments: LiveDanmakuComment[] = [];
           for (const packet of packets) {
             if (packet.op === OP_AUTH_REPLY) {
               if (authed) continue;
@@ -756,6 +725,7 @@ export async function startLiveDanmaku(
               continue;
             }
             for (const message of decodeCmdPayload(packet.body)) {
+              if (closed || handle !== socket) return;
               const added = commentsOf(message, comboCounts);
               if (added.length === 0) {
                 if (debug) {
@@ -798,27 +768,30 @@ export async function startLiveDanmaku(
                   });
                 }
               }
-              comments.push(...added);
+              // 一条命令解析出来就立即交给宿主，不积压到整包处理完。
+              emittedTotal += added.length;
+              if (debug) {
+                // 与收到该弹幕所属 WS 消息的时间对照，便于定位解析/emit 延迟。
+                const emittedAt = Date.now();
+                logDebug("直播弹幕推送批次", {
+                  roomId,
+                  comments: added.length,
+                  total: emittedTotal,
+                  receivedAt,
+                  emittedAt,
+                  latencyMs: emittedAt - receivedAt,
+                });
+              }
+              if (!firstBatchLogged) {
+                firstBatchLogged = true;
+                logInfo("直播弹幕首批到达", {
+                  roomId,
+                  comments: added.length,
+                  total: emittedTotal,
+                });
+              }
+              emit(added);
             }
-          }
-          if (comments.length > 0 && !closed) {
-            emittedTotal += comments.length;
-            if (debug) {
-              logDebug("直播弹幕推送批次", {
-                roomId,
-                comments: comments.length,
-                total: emittedTotal,
-              });
-            }
-            if (!firstBatchLogged) {
-              firstBatchLogged = true;
-              logInfo("直播弹幕首批到达", {
-                roomId,
-                comments: comments.length,
-                total: emittedTotal,
-              });
-            }
-            deliver(comments);
           }
         } catch (error) {
           logWarn("直播弹幕解析失败", { roomId, error: errorText(error) });
